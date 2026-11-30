@@ -123,7 +123,7 @@ Against the fixed `heuristic:2` opponent the same run hovered around even
 matches are noisy, and a tiny network learns to beat its own earlier versions
 faster than it learns to beat one particular outside style. This is why
 snapshot-vs-snapshot matches are the better progress measure. The GPU presets
-use a ~25× larger network and ~4× more visits.
+use a ~16× larger network (3.1M parameters; `large` is 10.4M) and ~4× more visits.
 
 ### Training tricks used (and how to turn them off)
 
