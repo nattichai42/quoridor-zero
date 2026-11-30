@@ -67,7 +67,7 @@ Presets (override any value with a flag, e.g. `--games 2048 --full-visits 600`):
 Each iteration prints a line like:
 
 ```
-iter 12: 96 games (avg 71 plies, capped 0%), policy 1.912 (target entropy 1.401), value 0.402, 7,100 evals/s, 52s | vs heuristic:2: 15W 5L 0D (Elo +191)
+iter 27: 178 games (avg 69 plies, capped 0%), policy 1.846 (target entropy 1.357), value 0.335, 7,010 evals/s, 92s | vs heuristic:2: 15W 4L 1D (Elo +215)
 ```
 
 * **evals/s** — network evaluations per second during self-play; the main
@@ -92,17 +92,38 @@ runs/main/log.jsonl          per-iteration metrics
 ### How strong will it get, and how long does it take?
 
 Nobody can promise "as strong as Ishtar": that depends on compute, network
-size and tuning, and Ishtar's own training budget is not public. What this
-code gives you is the full recipe. Strength grows with the total number of
-self-play games, roughly logarithmically, so:
+size and tuning, and Ishtar's own training budget is not public. This code
+gives you the full recipe; strength grows with the number of self-play games
+and network size, with diminishing returns.
 
-* hours on one GPU — clearly stronger than casual players;
-* days on one GPU — strong; this is where you compare against other engines;
-* beyond that — scale up (`--preset large`, more games and visits).
+Measure instead of guessing:
 
-Measure progress instead of guessing: run `qzero-eval` between snapshots
-(e.g. `iter_0100.pt` vs `iter_0050.pt`). When newer snapshots stop winning,
-increase network size or visits.
+* watch the `vs heuristic:2` line until the network wins nearly every game;
+* then run `qzero-eval` between snapshots (e.g. `iter_0100.pt` vs
+  `iter_0050.pt`). While newer snapshots keep winning, keep training. When
+  they stop, increase network size (start a new run with `--preset large`) or
+  visits.
+
+The `evals/s` figure tells you the cost: one full-search sample costs about
+`full_visits / full_prob` network evaluations (≈1,600 with the `gpu` preset).
+
+### Reference: a 45-minute CPU run
+
+To check the pipeline end to end, the `cpu` preset was run for 30 iterations
+on a 4-core machine with no GPU (0.19M-parameter network, ~6,500 evals/s,
+~80 s per iteration, about 5,300 self-play games in total):
+
+| Match (64 visits per move, 80 games) | Result |
+|---|---|
+| iteration 30 vs warm-start network | 80 W – 0 L |
+| iteration 30 vs iteration 10 | 68 W – 12 L (≈ +300 Elo) |
+
+Against the fixed `heuristic:2` opponent the same run hovered around even
+(20-game matches between −190 and +215 Elo; 91 W – 102 L pooled). Short
+matches are noisy, and a tiny network learns to beat its own earlier versions
+faster than it learns to beat one particular outside style. This is why
+snapshot-vs-snapshot matches are the better progress measure. The GPU presets
+use a ~25× larger network and ~4× more visits.
 
 ### Training tricks used (and how to turn them off)
 

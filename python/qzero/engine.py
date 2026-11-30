@@ -45,7 +45,7 @@ class EngineSession:
         batch: int = 64,
         multipv: int = 5,
         glendenning: bool = False,
-        ponder_visit_limit: int = 2_000_000,
+        ponder_visit_limit: int = 1_000_000,
         info_interval: float = 0.3,
     ):
         self.player = MctsPlayer(evaluator, visits=visits, batch=batch)
