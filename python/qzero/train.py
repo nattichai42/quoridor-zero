@@ -272,11 +272,34 @@ def evaluate_vs(model, device, opponent: str, games: int, visits: int, seed: int
 # ---------------------------------------------------------------------------
 
 
+# Flags that only affect the current invocation and are not saved in config.json.
+SESSION_ONLY = ("run", "preset", "max_hours", "prune_data")
+
+
+def prune_data(run: Path, window: int) -> int:
+    """Delete self-play files that are no longer inside the replay window.
+
+    Keeps the newest files until they hold at least `window` samples.
+    Returns the number of files deleted.
+    """
+    files = sorted((run / "data").glob("iter_*.npz"), reverse=True)
+    kept_samples = 0
+    deleted = 0
+    for i, f in enumerate(files):
+        if kept_samples >= window and i > 0:
+            f.unlink()
+            deleted += 1
+            continue
+        with np.load(f) as d:
+            kept_samples += len(d["z"])
+    return deleted
+
+
 def build_config(args) -> dict:
     cfg = dict(DEFAULTS)
     cfg.update(PRESETS[args.preset])
     for k, v in vars(args).items():
-        if k in ("run", "preset") or v is None:
+        if k in SESSION_ONLY or v is None:
             continue
         cfg[k] = v
     cfg["preset"] = args.preset
@@ -300,11 +323,16 @@ def main(argv=None) -> None:
     ]:
         ap.add_argument("--" + name.replace("_", "-"), dest=name, type=typ, default=None)
     ap.add_argument("--compile", action="store_true", default=None, help="torch.compile the network (CUDA)")
+    ap.add_argument("--max-hours", dest="max_hours", type=float, default=None,
+                    help="stop after the last iteration that fits in this many hours (for time-limited sessions)")
+    ap.add_argument("--prune-data", dest="prune_data", action="store_true", default=None,
+                    help="delete self-play files that have left the replay window (saves disk)")
     ap.add_argument("--pipeline", dest="pipeline", action=argparse.BooleanOptionalAction, default=None,
                     help="overlap tree search and network evaluation with two game groups (default: on for CUDA)")
     ap.add_argument("--no-adjudicate", dest="adjudicate", action="store_false", default=None,
                     help="score games that hit --max-plies as draws instead of giving them to the race leader")
     args = ap.parse_args(argv)
+    session_start = time.time()
 
     run = Path(args.run)
     (run / "data").mkdir(parents=True, exist_ok=True)
@@ -314,7 +342,7 @@ def main(argv=None) -> None:
         # The architecture is fixed for the lifetime of a run.
         cfg = json.loads(cfg_path.read_text())
         for k, v in vars(args).items():
-            if k not in ("run", "preset", "blocks", "channels") and v is not None:
+            if k not in SESSION_ONLY + ("blocks", "channels") and v is not None:
                 cfg[k] = v
     else:
         cfg = build_config(args)
@@ -402,7 +430,17 @@ def main(argv=None) -> None:
         )
 
     end = iteration + cfg["iterations"]
+    last_iter_s = 0.0
     while iteration < end:
+        if args.max_hours is not None:
+            used = time.time() - session_start
+            if used + 1.15 * last_iter_s > args.max_hours * 3600:
+                print(
+                    f"Stopping: {used / 3600:.2f} h used, next iteration (~{last_iter_s / 60:.0f} min) "
+                    f"would exceed --max-hours {args.max_hours}. Checkpoint is saved; rerun to resume.",
+                    flush=True,
+                )
+                break
         iteration += 1
         t0 = time.time()
         (planes, policy, z, q), results, evals, sp_time = run_selfplay(groups, evaluator, cfg["samples_per_iter"])
@@ -456,6 +494,9 @@ def main(argv=None) -> None:
             e = record["eval"]
             msg += f" | vs {e['opponent']}: {e['wins']}W {e['losses']}L {e['draws']}D (Elo {e['elo']:+.0f})"
         print(msg, flush=True)
+        last_iter_s = time.time() - t0
+        if args.prune_data:
+            prune_data(run, cfg["window"])
 
 
 if __name__ == "__main__":
