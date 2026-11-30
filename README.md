@@ -98,6 +98,21 @@ runs/main/data/iter_*.npz    self-play samples (reloaded on resume)
 runs/main/log.jsonl          per-iteration metrics
 ```
 
+### Free training on Kaggle
+
+[`notebooks/kaggle_train.ipynb`](notebooks/kaggle_train.ipynb) trains on Kaggle's free GPU
+(about 30 GPU hours per week) and continues the same run across sessions:
+
+1. On Kaggle: **Create → New Notebook → File → Import Notebook**, and import the notebook's GitHub URL
+   or upload the file.
+2. Session options: **Accelerator** `GPU T4 x2` or `GPU P100`; **Internet** on (needs a phone-verified account).
+3. **Save Version → Save & Run All (Commit)**. It trains for `MAX_HOURS` (8.5 by default) in the
+   background, then saves the run and `models/<run>-latest.pt` as the version's output.
+4. Next session: **Add Input → Your Work → Notebooks →** this notebook, then commit again; it resumes.
+
+The trainer flags that make this work are usable anywhere: `--max-hours H` stops after the last iteration
+that fits in H hours, and `--prune-data` deletes self-play files that have left the replay window.
+
 ### How strong will it get, and how long does it take?
 
 Nobody can promise "as strong as Ishtar": that depends on compute, network
