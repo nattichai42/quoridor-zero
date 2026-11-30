@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QZero Board</title>
+<style>
+  :root {
+    --bg: #f4f1ea; --panel: #ffffff; --ink: #24211c; --muted: #7a7266; --line: #e2dccf;
+    --board: #e9dcc0; --cell: #cfa87a; --cell-hi: #9fc48a; --wall: #5b3a1e; --wall-ok: rgba(70,140,60,.75);
+    --p1: #f7f3ea; --p1-edge: #8b8173; --p2: #4a2c12; --accent: #2f6db5; --bar-p1: #f7f3ea; --bar-p2: #3a2a1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1f1d1a; --panel: #2a2723; --ink: #ece6da; --muted: #a39a8c; --line: #3b3731;
+      --board: #3a332a; --cell: #b58c5f; --cell-hi: #7fae6b; --wall: #f0c98f; --wall-ok: rgba(120,200,110,.8);
+      --accent: #6aa7ec; --bar-p2: #120e0a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; }
+  main { display: flex; flex-wrap: wrap; gap: 20px; padding: 20px 16px; justify-content: center; align-items: flex-start; }
+  .boardwrap { display: flex; gap: 10px; align-items: stretch; max-width: 100%; }
+  svg#board { width: min(600px, calc(100vw - 60px)); height: auto; background: var(--board); border-radius: 14px; touch-action: none; user-select: none; }
+  .evalbar { width: 16px; border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; border: 1px solid var(--line); background: var(--bar-p2); }
+  .evalbar .p1 { background: var(--bar-p1); transition: height .3s; margin-top: auto; }
+  aside { width: 360px; max-width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  h1 { font-size: 16px; margin: 0; display: flex; justify-content: space-between; align-items: center; }
+  .status { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #c33; display: inline-block; }
+  .dot.on { background: #3a3; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button, select, input { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  input[type=number] { width: 90px; }
+  .stats { display: flex; gap: 16px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .stats b { color: var(--ink); font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td, th { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: 12px; }
+  td.mv { font-weight: 600; }
+  td.pv { color: var(--muted); font-size: 12px; word-break: break-word; }
+  tr.cand { cursor: pointer; }
+  tr.cand:hover td { background: var(--bg); }
+  .history { max-height: 160px; overflow: auto; font-variant-numeric: tabular-nums; display: flex; flex-wrap: wrap; gap: 2px 8px; }
+  .history span { cursor: pointer; padding: 0 3px; border-radius: 4px; }
+  .history span.cur { background: var(--accent); color: #fff; }
+  .muted { color: var(--muted); font-size: 12px; }
+  textarea { width: 100%; font: 12px ui-monospace, monospace; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 6px; resize: vertical; }
+  .banner { padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<main>
+  <div class="boardwrap">
+    <div class="evalbar" title="Player 1 win probability"><div class="p1" id="barp1" style="height:50%"></div></div>
+    <svg id="board" viewBox="0 0 620 620"></svg>
+  </div>
+  <aside>
+    <h1>QZero analysis <span class="status"><span class="dot" id="dot"></span><span id="conn">connecting…</span></span></h1>
+    <div class="banner" id="banner">Player 1 to move</div>
+    <div class="row">
+      <button id="analyze">Analyze</button>
+      <button id="enginemove">Engine move</button>
+      <label class="muted">Engine plays
+        <select id="enginePlays"><option value="none">nobody</option><option value="1">P1</option><option value="2">P2</option><option value="both">both</option></select>
+      </label>
+    </div>
+    <div class="row">
+      <label class="muted">Visits/move <input type="number" id="visits" value="800" min="1" step="100"></label>
+      <button id="new">New</button><button id="back">◀</button><button id="fwd">▶</button><button id="flip">Flip</button>
+    </div>
+    <div class="stats"><span>P1 win <b id="win">–</b></span><span>Visits <b id="nvis">0</b></span><span>Depth <b id="depth">0</b></span></div>
+    <table>
+      <thead><tr><th>Move</th><th>P1 win</th><th>Visits</th><th>Line</th></tr></thead>
+      <tbody id="pvs"></tbody>
+    </table>
+    <div>
+      <div class="muted">Moves (click to jump)</div>
+      <div class="history" id="history"></div>
+    </div>
+    <div>
+      <div class="muted">Position (quoridor-ai.com format) — edit and press Load</div>
+      <textarea id="pos" rows="2"></textarea>
+      <div class="row"><button id="load">Load</button><span class="muted">Click a green square to move. Hover between squares to place a wall; Shift switches orientation.</span></div>
+    </div>
+  </aside>
+</main>
+<script>
+"use strict";
+const FILES = "abcdefghi";
+const CELL = 56, GAP = 10, PAD = 20, S = CELL + GAP;
+const svg = document.getElementById("board");
+const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------- game model
+function initialState() {
+  return { pawn: [{ r: 0, c: 4 }, { r: 8, c: 4 }], h: new Set(), v: new Set(), wl: [10, 10], tm: 0 };
+}
+function cloneState(s) {
+  return { pawn: s.pawn.map((p) => ({ ...p })), h: new Set(s.h), v: new Set(s.v), wl: [...s.wl], tm: s.tm };
+}
+function parseMove(m) {
+  const c = FILES.indexOf(m[0]), r = parseInt(m[1], 10) - 1;
+  if (m.length === 2) return { kind: "pawn", r, c };
+  return { kind: m[2] === "h" ? "h" : "v", r, c, slot: r * 8 + c };
+}
+function applyMove(s, m) {
+  const t = cloneState(s), mv = parseMove(m);
+  if (mv.kind === "pawn") t.pawn[t.tm] = { r: mv.r, c: mv.c };
+  else { t[mv.kind].add(mv.slot); t.wl[t.tm] -= 1; }
+  t.tm ^= 1;
+  return t;
+}
+function winner(s) {
+  if (s.pawn[0].r === 8) return 0;
+  if (s.pawn[1].r === 0) return 1;
+  return null;
+}
+const sq = (p) => FILES[p.c] + (p.r + 1);
+const slotName = (slot) => FILES[slot % 8] + (Math.floor(slot / 8) + 1);
+function positionString(s) {
+  const walls = (set) => [...set].sort((a, b) => a - b).map(slotName).join("");
+  return `${walls(s.h)} / ${walls(s.v)} / ${sq(s.pawn[0])} ${sq(s.pawn[1])} / ${s.wl[0]} ${s.wl[1]} / ${s.tm + 1}`;
+}
+function parsePosition(str) {
+  const parts = str.split("/").map((x) => x.trim());
+  if (parts.length !== 5) throw new Error("expected 5 fields separated by '/'");
+  const s = initialState();
+  s.h = new Set((parts[0].replace(/\s/g, "").match(/../g) || []).map((n) => parseMove(n + "h").slot));
+  s.v = new Set((parts[1].replace(/\s/g, "").match(/../g) || []).map((n) => parseMove(n + "v").slot));
+  const pw = parts[2].split(/\s+/);
+  s.pawn = pw.map((n) => { const m = parseMove(n); return { r: m.r, c: m.c }; });
+  s.wl = parts[3].split(/\s+/).map(Number);
+  s.tm = parts[4] === "2" ? 1 : 0;
+  return s;
+}
+
+let start = initialState();
+let moves = [];
+let cursor = 0; // number of moves applied
+let flipped = false;
+let legal = new Set();
+let analyzing = false;
+let awaitingLegal = true;
+let engineThinking = false;
+let lastInfo = { score: 0.5, ptm: 1, visits: 0, depth: 0, pvs: [] };
+
+function current() {
+  let s = start;
+  for (let i = 0; i < cursor; i++) s = applyMove(s, moves[i]);
+  return s;
+}
+
+// ---------------------------------------------------------------- engine link
+let ws = null;
+function send(line) { if (ws && ws.readyState === 1) ws.send(line); }
+function connect() {
+  const url = (location.protocol === "https:" ? "wss://" : "ws://") + (location.host || "127.0.0.1:8765") + "/";
+  ws = new WebSocket(url);
+  ws.onopen = () => { $("dot").classList.add("on"); $("conn").textContent = "engine connected"; send("setoption name notation value official"); sync(); };
+  ws.onclose = () => { $("dot").classList.remove("on"); $("conn").textContent = "disconnected — retrying"; setTimeout(connect, 1500); };
+  ws.onmessage = (e) => String(e.data).split("\n").forEach(onLine);
+}
+function onLine(line) {
+  if (line.startsWith("legalmoves")) {
+    legal = new Set(line.split(" ").slice(1).filter(Boolean));
+    awaitingLegal = false;
+    draw();
+    return;
+  }
+  if (awaitingLegal) return; // output from a search on an older position
+  if (line.startsWith("info ")) {
+    const t = line.split(" ");
+    const get = (k) => { const i = t.indexOf(k); return i >= 0 ? t[i + 1] : undefined; };
+    if (get("multipv") !== undefined) {
+      const k = parseInt(get("multipv"), 10);
+      const pvIdx = t.indexOf("pv");
+      if (k === 1) lastInfo.pvs = [];
+      lastInfo.pvs[k - 1] = { score: parseFloat(get("score")), visits: +get("visits"), pct: parseFloat(get("visitspct")), pv: pvIdx >= 0 ? t.slice(pvIdx + 1) : [] };
+    } else {
+      lastInfo.score = parseFloat(get("score")); lastInfo.ptm = +get("playertomove");
+      lastInfo.visits = +get("visits"); lastInfo.depth = +get("depth");
+    }
+    showInfo();
+  } else if (line.startsWith("bestmove ")) {
+    engineThinking = false;
+    const m = line.split(" ")[1];
+    if (legal.has(m)) play(m);
+  } else if (line.startsWith("log ")) {
+    console.log(line);
+  }
+}
+function sync() {
+  const s = current();
+  awaitingLegal = true;
+  legal = new Set();
+  lastInfo = { score: 0.5, ptm: s.tm + 1, visits: 0, depth: 0, pvs: [] };
+  send("setposition " + positionString(s));
+  send("legalmoves");
+  const over = winner(s) !== null;
+  const plays = $("enginePlays").value;
+  const engineTurn = !over && (plays === "both" || plays === String(s.tm + 1));
+  if (engineTurn) {
+    engineThinking = true;
+    send("setoption name visits value " + Math.max(1, parseInt($("visits").value, 10) || 800));
+    send("go");
+  } else if (analyzing && !over) {
+    send("go ponder");
+  }
+  draw();
+  showInfo();
+}
+
+// ---------------------------------------------------------------- actions
+function play(m) {
+  moves = moves.slice(0, cursor);
+  moves.push(m);
+  cursor = moves.length;
+  sync();
+}
+$("analyze").onclick = () => { analyzing = !analyzing; $("analyze").classList.toggle("on", analyzing); if (!analyzing) send("stop"); sync(); };
+$("enginemove").onclick = () => {
+  if (winner(current()) !== null) return;
+  engineThinking = true;
+  send("setoption name visits value " + Math.max(1, parseInt($("visits").value, 10) || 800));
+  send("go");
+};
+$("enginePlays").onchange = () => sync();
+$("new").onclick = () => { start = initialState(); moves = []; cursor = 0; sync(); };
+$("back").onclick = () => { if (cursor > 0) { cursor--; sync(); } };
+$("fwd").onclick = () => { if (cursor < moves.length) { cursor++; sync(); } };
+$("flip").onclick = () => { flipped = !flipped; draw(); };
+$("load").onclick = () => {
+  try { start = parsePosition($("pos").value); moves = []; cursor = 0; sync(); }
+  catch (e) { alert("Could not read position: " + e.message); }
+};
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+  if (e.key === "ArrowLeft") $("back").click();
+  if (e.key === "ArrowRight") $("fwd").click();
+  if (e.key === "Shift") { shift = true; drawHover(); }
+});
+document.addEventListener("keyup", (e) => { if (e.key === "Shift") { shift = false; drawHover(); } });
+
+// ---------------------------------------------------------------- drawing
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  (parent || svg).appendChild(e);
+  return e;
+}
+// display <-> real coordinates
+const disp = (r, c) => (flipped ? { dr: r, dc: 8 - c } : { dr: 8 - r, dc: c });
+const cellXY = (r, c) => { const d = disp(r, c); return { x: PAD + d.dc * S, y: PAD + d.dr * S }; };
+function wallRect(kind, slot) {
+  const r = Math.floor(slot / 8), c = slot % 8;
+  const a = cellXY(r, c), b = cellXY(r + 1, c + 1);
+  const cx = (a.x + b.x) / 2 + CELL / 2, cy = (a.y + b.y) / 2 + CELL / 2;
+  const len = 2 * CELL + GAP;
+  return kind === "h"
+    ? { x: cx - len / 2, y: cy - GAP / 2, width: len, height: GAP }
+    : { x: cx - GAP / 2, y: cy - len / 2, width: GAP, height: len };
+}
+let hoverLayer = null, hover = null, shift = false;
+function draw() {
+  svg.innerHTML = "";
+  const s = current();
+  const pvFirst = lastInfo.pvs[0] && lastInfo.pvs[0].pv[0];
+  for (let r = 0; r < 9; r++) for (let c = 0; c < 9; c++) {
+    const { x, y } = cellXY(r, c);
+    const name = FILES[c] + (r + 1);
+    const isLegal = legal.has(name) && !engineThinking;
+    const rect = el("rect", { x, y, width: CELL, height: CELL, rx: 6, fill: isLegal ? "var(--cell-hi)" : "var(--cell)" });
+    if (isLegal) { rect.style.cursor = "pointer"; rect.addEventListener("click", () => play(name)); }
+    if (name === pvFirst) el("rect", { x: x + 3, y: y + 3, width: CELL - 6, height: CELL - 6, rx: 5, fill: "none", stroke: "var(--accent)", "stroke-width": 3, "pointer-events": "none" });
+  }
+  // coordinates
+  for (let i = 0; i < 9; i++) {
+    const a = cellXY(0, i), b = cellXY(i, 0);
+    el("text", { x: a.x + CELL / 2, y: flipped ? 14 : 616, "text-anchor": "middle", "font-size": 11, fill: "var(--muted)" }).textContent = FILES[i];
+    el("text", { x: 8, y: b.y + CELL / 2 + 4, "text-anchor": "middle", "font-size": 11, fill: "var(--muted)" }).textContent = i + 1;
+  }
+  for (const slot of s.h) el("rect", { ...wallRect("h", slot), rx: 3, fill: "var(--wall)" });
+  for (const slot of s.v) el("rect", { ...wallRect("v", slot), rx: 3, fill: "var(--wall)" });
+  if (pvFirst && pvFirst.length === 3) el("rect", { ...wallRect(pvFirst[2], parseMove(pvFirst).slot), rx: 3, fill: "none", stroke: "var(--accent)", "stroke-width": 2, "stroke-dasharray": "4 3" });
+  s.pawn.forEach((p, i) => {
+    const { x, y } = cellXY(p.r, p.c);
+    el("circle", { cx: x + CELL / 2, cy: y + CELL / 2, r: CELL * 0.36, fill: i === 0 ? "var(--p1)" : "var(--p2)", stroke: i === 0 ? "var(--p1-edge)" : "none", "stroke-width": 2, "pointer-events": "none" });
+  });
+  hoverLayer = el("g", {});
+  drawHover();
+  // side info
+  const w = winner(s);
+  $("banner").textContent = w !== null ? `Player ${w + 1} wins` :
+    `Player ${s.tm + 1} to move · walls P1 ${s.wl[0]}, P2 ${s.wl[1]}` + (engineThinking ? " · engine thinking…" : "");
+  $("pos").value = positionString(s);
+  const hist = $("history");
+  hist.innerHTML = "";
+  moves.forEach((m, i) => {
+    const sp = document.createElement("span");
+    sp.textContent = (i % 2 === 0 ? `${i / 2 + 1}. ` : "") + m;
+    if (i + 1 === cursor) sp.className = "cur";
+    sp.onclick = () => { cursor = i + 1; sync(); };
+    hist.appendChild(sp);
+  });
+}
+function drawHover() {
+  if (!hoverLayer) return;
+  hoverLayer.innerHTML = "";
+  if (!hover || engineThinking) return;
+  const kind = shift ? (hover.kind === "h" ? "v" : "h") : hover.kind;
+  const name = slotName(hover.slot) + kind;
+  if (!legal.has(name)) return;
+  const r = el("rect", { ...wallRect(kind, hover.slot), rx: 3, fill: "var(--wall-ok)" }, hoverLayer);
+  r.style.pointerEvents = "none";
+}
+function slotAt(evt) {
+  const pt = svg.createSVGPoint();
+  pt.x = evt.clientX; pt.y = evt.clientY;
+  const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+  const u = (p.x - PAD) / S, v = (p.y - PAD) / S;
+  const inVGap = u - Math.floor(u) > CELL / S, inHGap = v - Math.floor(v) > CELL / S;
+  if (!inVGap && !inHGap) return null;
+  const clamp = (k) => Math.min(8, Math.max(1, k));
+  if (inHGap && (!inVGap || Math.abs(v - Math.floor(v) - 0.92) <= Math.abs(u - Math.floor(u) - 0.92))) {
+    const a = Math.floor(v); if (a < 0 || a > 7) return null;
+    const k = clamp(Math.round((p.x - PAD + GAP / 2) / S));
+    return { kind: "h", slot: (flipped ? a : 7 - a) * 8 + (flipped ? 8 - k : k - 1) };
+  }
+  const a = Math.floor(u); if (a < 0 || a > 7) return null;
+  const k = clamp(Math.round((p.y - PAD + GAP / 2) / S));
+  return { kind: "v", slot: (flipped ? k - 1 : 8 - k) * 8 + (flipped ? 7 - a : a) };
+}
+svg.addEventListener("mousemove", (e) => { hover = slotAt(e); drawHover(); });
+svg.addEventListener("mouseleave", () => { hover = null; drawHover(); });
+svg.addEventListener("click", (e) => {
+  const h = slotAt(e);
+  if (!h || engineThinking) return;
+  const kind = shift || e.shiftKey ? (h.kind === "h" ? "v" : "h") : h.kind;
+  const name = slotName(h.slot) + kind;
+  if (legal.has(name)) play(name);
+});
+
+function showInfo() {
+  const p1 = lastInfo.ptm === 1 ? lastInfo.score : 1 - lastInfo.score;
+  const has = lastInfo.visits > 0;
+  $("barp1").style.height = (has ? p1 * 100 : 50) + "%";
+  $("win").textContent = has ? (p1 * 100).toFixed(1) + "%" : "–";
+  $("nvis").textContent = lastInfo.visits.toLocaleString();
+  $("depth").textContent = lastInfo.depth;
+  const tb = $("pvs");
+  tb.innerHTML = "";
+  lastInfo.pvs.filter(Boolean).forEach((m) => {
+    const tr = document.createElement("tr");
+    tr.className = "cand";
+    const moverWin = lastInfo.ptm === 1 ? m.score : 1 - m.score;
+    tr.innerHTML = `<td class="mv"></td><td>${(moverWin * 100).toFixed(1)}%</td><td>${(m.pct * 100).toFixed(1)}%</td><td class="pv"></td>`;
+    tr.children[0].textContent = m.pv[0] || "";
+    tr.children[3].textContent = m.pv.slice(1).join(" ");
+    tr.onclick = () => { if (legal.has(m.pv[0])) play(m.pv[0]); };
+    tb.appendChild(tr);
+  });
+  draw();
+}
+
+draw();
+connect();
+</script>
+</body>
+</html>

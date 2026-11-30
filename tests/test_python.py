@@ -1,0 +1,97 @@
+import numpy as np
+import torch
+
+import qzero
+from qzero.net import MIRROR_PLANES, MIRROR_POLICY, NetConfig, QNet, mirror_batch
+
+
+def mirror_move(name: str) -> str:
+    a = qzero.parse_action(name)
+    return qzero.action_name(qzero.mirror_action(a))
+
+
+def test_mirror_augmentation_matches_engine():
+    rng = np.random.default_rng(0)
+    for _ in range(30):
+        st, ms = qzero.State(), qzero.State()
+        for _ in range(int(rng.integers(0, 30))):
+            legal = st.legal_moves()
+            if not legal:
+                break
+            m = legal[int(rng.integers(len(legal)))]
+            st.play(m)
+            ms.play(mirror_move(m))
+        x = torch.from_numpy(st.encode()[None])
+        flip = st.to_move == 1
+        canon = lambda a: qzero.flip_action(a) if flip else a  # noqa: E731
+        pol = torch.zeros(1, qzero.NUM_ACTIONS)
+        legal = [canon(a) for a in st.legal_actions()]
+        pol[0, legal] = torch.rand(len(legal)) + 0.01
+        xm, pm = mirror_batch(x, pol)
+        assert torch.equal(xm[0], torch.from_numpy(ms.encode()))
+        # Mirrored policy mass sits exactly on the mirrored position's legal moves.
+        mirrored_legal = sorted(canon(a) for a in ms.legal_actions())
+        assert sorted(torch.nonzero(pm[0]).flatten().tolist()) == mirrored_legal
+
+
+def test_mirror_is_involution():
+    assert np.array_equal(MIRROR_POLICY[MIRROR_POLICY], np.arange(qzero.NUM_ACTIONS))
+    assert np.array_equal(MIRROR_PLANES[MIRROR_PLANES], np.arange(len(MIRROR_PLANES)))
+
+
+def test_network_shapes():
+    net = QNet(NetConfig(blocks=2, channels=16)).eval()
+    x = torch.from_numpy(np.stack([qzero.State().encode()] * 3))
+    logits, v = net(x)
+    assert logits.shape == (3, qzero.NUM_ACTIONS)
+    assert v.shape == (3,)
+    assert torch.all(v.abs() <= 1)
+
+
+def test_position_parsing_site_format():
+    st = qzero.State.from_position("e4 / d7 / e3 e8 / 9 9 / 2", glendenning=True)
+    assert st.pawns == ("e3", "e8")
+    assert st.to_move == 1
+    assert st.to_position() == "e3 / d6 / e3 e8 / 9 9 / 2"
+    import pytest
+
+    with pytest.raises(ValueError):
+        st.play("e4h", glendenning=True)  # same wall as e3h in official notation
+
+
+def test_engine_protocol_roundtrip():
+    from qzero.engine import EngineSession
+    from qzero.net import UniformEvaluator
+
+    out = []
+    eng = EngineSession(UniformEvaluator(), out.append, visits=64, batch=8, multipv=3)
+    for line in [
+        '{"token":"x","version":"0.0.0"}',
+        "setoption name multipv value 2",
+        "setposition  /  / e1 e9 / 10 10 / 1",
+        "makemove e2 e8",
+        "setoption name visits value 50",
+        "go",
+    ]:
+        eng.handle(line)
+    eng.wait()
+    best = [l for l in out if l.startswith("bestmove")]
+    assert len(best) == 1
+    st = qzero.State.from_position("/ / e2 e8 / 10 10 / 1")
+    assert best[0].split()[1] in st.legal_moves()
+    infos = [l for l in out if l.startswith("info multipv")]
+    assert infos and all(" pv " in l for l in infos)
+    assert not any(l.startswith("log Error") for l in out)
+
+    out.clear()
+    eng.handle("go ponder")
+    import time
+
+    time.sleep(0.3)
+    eng.handle("stop")
+    assert any(l.startswith("info playertomove") for l in out)
+    assert not any(l.startswith("bestmove") for l in out)
+
+    out.clear()
+    eng.handle("makemove z9")
+    assert out and out[0].startswith("log Warning")

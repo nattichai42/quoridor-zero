@@ -1,0 +1,433 @@
+//! Batched self-play: many games run side by side, each with its own search
+//! tree. Every round, each game hands out one or more leaves; the caller runs
+//! the network on the whole batch and passes the results back.
+//!
+//! Uses KataGo-style "playout cap randomisation": a fraction of moves get a
+//! full search (with Dirichlet noise) and are recorded as training samples,
+//! the rest get a cheap search and are only played.
+
+use crate::game::*;
+use crate::mcts::*;
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
+
+pub const FEAT_LEN: usize = NUM_PLANES * NSQ;
+
+#[derive(Clone, Debug)]
+pub struct SelfPlayConfig {
+    pub search: SearchConfig,
+    pub full_visits: u32,
+    pub fast_visits: u32,
+    pub full_prob: f32,
+    /// Moves are sampled from the visit distribution for the first `temp_plies`
+    /// plies, then the most visited move is played.
+    pub temp_plies: u16,
+    pub temperature: f32,
+    /// Games longer than this are stopped and scored as a draw, or given to
+    /// the race leader when `adjudicate` is set.
+    pub max_plies: u16,
+    pub adjudicate: bool,
+    pub leaves_per_game: usize,
+    pub seed: u64,
+}
+
+impl Default for SelfPlayConfig {
+    fn default() -> Self {
+        SelfPlayConfig {
+            search: SearchConfig::default(),
+            full_visits: 400,
+            fast_visits: 80,
+            full_prob: 0.25,
+            temp_plies: 8,
+            temperature: 1.0,
+            max_plies: 200,
+            adjudicate: true,
+            leaves_per_game: 1,
+            seed: 0,
+        }
+    }
+}
+
+pub struct Sample {
+    pub features: Vec<f32>,
+    pub policy: Vec<f32>,
+    /// Final game result for the side to move: +1 win, -1 loss, 0 draw.
+    pub z: f32,
+    /// Root search value for the side to move.
+    pub q: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GameResult {
+    pub winner: Option<u8>,
+    pub plies: u16,
+    pub adjudicated: bool,
+}
+
+/// Who wins a pure pawn race from here (ignoring walls still in hand):
+/// the side to move wins ties because it moves first.
+pub fn race_leader(st: &State) -> u8 {
+    let me = st.to_move as usize;
+    let d_me = st.distance(me) as i32;
+    let d_op = st.distance(1 - me) as i32;
+    let w_me = st.walls_left[me] as i32;
+    let w_op = st.walls_left[1 - me] as i32;
+    // Each wall in hand is worth roughly one step of delay for the opponent.
+    if d_me - w_me <= d_op - w_op {
+        st.to_move
+    } else {
+        1 - st.to_move
+    }
+}
+
+struct Record {
+    features: Vec<f32>,
+    policy: Vec<f32>,
+    to_move: u8,
+    q: f32,
+}
+
+pub(crate) struct Pending {
+    pub node: u32,
+    pub path: Vec<u32>,
+    pub legal: Vec<Action>,
+}
+
+struct Slot {
+    state: State,
+    tree: Tree,
+    target: u32,
+    full: bool,
+    records: Vec<Record>,
+    pending: Vec<Pending>,
+    feat: Vec<f32>,
+    rng: SmallRng,
+    samples: Vec<Sample>,
+    results: Vec<GameResult>,
+}
+
+impl Slot {
+    fn new(seed: u64) -> Self {
+        let state = State::new();
+        Slot {
+            state,
+            tree: Tree::new(state),
+            target: 0,
+            full: false,
+            records: Vec::new(),
+            pending: Vec::new(),
+            feat: Vec::new(),
+            rng: SmallRng::seed_from_u64(seed),
+            samples: Vec::new(),
+            results: Vec::new(),
+        }
+    }
+
+    fn new_search(&mut self, cfg: &SelfPlayConfig) {
+        self.tree.reset(self.state);
+        self.full = self.rng.gen::<f32>() < cfg.full_prob;
+        self.target = if self.full { cfg.full_visits } else { cfg.fast_visits }.max(1);
+    }
+
+    fn gather(&mut self, cfg: &SelfPlayConfig, noisy: &SearchConfig, plain: &SearchConfig) {
+        self.feat.clear();
+        debug_assert!(self.pending.is_empty());
+        loop {
+            if self.target == 0 {
+                self.new_search(cfg);
+            }
+            if self.tree.root_visits() >= self.target {
+                self.play_move(cfg);
+                continue;
+            }
+            let scfg = if self.full { noisy } else { plain };
+            while self.pending.len() < cfg.leaves_per_game && self.tree.root_visits() < self.target {
+                match self.tree.select(scfg) {
+                    Selection::Eval { node, path } => {
+                        let st = self.tree.nodes[node as usize].state;
+                        let off = self.feat.len();
+                        self.feat.resize(off + FEAT_LEN, 0.0);
+                        let mut legal = Vec::with_capacity(140);
+                        st.encode(&mut self.feat[off..], &mut legal);
+                        self.pending.push(Pending { node, path, legal });
+                    }
+                    Selection::Terminal => {}
+                    Selection::Collision => break,
+                }
+            }
+            if !self.pending.is_empty() {
+                return;
+            }
+        }
+    }
+
+    fn play_move(&mut self, cfg: &SelfPlayConfig) {
+        let children = self.tree.children(0);
+        let total: u32 = children.iter().map(|c| c.visits).sum();
+        let flip = self.state.to_move == 1;
+        if self.full && total > 0 {
+            let mut policy = vec![0.0f32; NUM_ACTIONS];
+            for c in &children {
+                let a = if flip { flip_action(c.action) } else { c.action };
+                policy[a as usize] = c.visits as f32 / total as f32;
+            }
+            let mut features = vec![0.0f32; FEAT_LEN];
+            let mut legal = Vec::new();
+            self.state.encode(&mut features, &mut legal);
+            self.records.push(Record { features, policy, to_move: self.state.to_move, q: self.tree.root().q_to_move() });
+        }
+        let action = if self.state.ply < cfg.temp_plies && cfg.temperature > 0.0 && total > 0 {
+            let inv_t = 1.0 / cfg.temperature;
+            let weights: Vec<f64> = children.iter().map(|c| (c.visits as f64).powf(inv_t as f64)).collect();
+            let sum: f64 = weights.iter().sum();
+            let mut x = self.rng.gen::<f64>() * sum;
+            let mut pick = children.len() - 1;
+            for (i, w) in weights.iter().enumerate() {
+                if x < *w {
+                    pick = i;
+                    break;
+                }
+                x -= w;
+            }
+            children[pick].action
+        } else {
+            children
+                .iter()
+                .max_by(|a, b| a.visits.cmp(&b.visits).then(a.q.partial_cmp(&b.q).unwrap()))
+                .expect("root has children")
+                .action
+        };
+        self.state.apply(action);
+        let winner = self.state.winner();
+        let stuck = winner.is_none() && self.state.legal_vec().is_empty();
+        if winner.is_some() || stuck || self.state.ply >= cfg.max_plies {
+            // A player with no legal move loses. Games that hit the ply cap are
+            // adjudicated on the pawn race if enabled, otherwise drawn.
+            let adjudicated = winner.is_none() && !stuck;
+            let winner = if stuck {
+                Some(1 - self.state.to_move)
+            } else if adjudicated && cfg.adjudicate {
+                Some(race_leader(&self.state))
+            } else {
+                winner
+            };
+            for r in self.records.drain(..) {
+                let z = match winner {
+                    Some(w) if w == r.to_move => 1.0,
+                    Some(_) => -1.0,
+                    None => 0.0,
+                };
+                self.samples.push(Sample { features: r.features, policy: r.policy, z, q: r.q });
+            }
+            self.results.push(GameResult { winner, plies: self.state.ply, adjudicated });
+            self.state = State::new();
+        }
+        self.new_search(cfg);
+    }
+
+    fn apply(&mut self, logits: &[f32], values: &[f32], noisy: &SearchConfig, plain: &SearchConfig) {
+        let scfg = if self.full { noisy } else { plain };
+        for (k, p) in self.pending.drain(..).enumerate() {
+            self.tree.expand(
+                p.node,
+                &p.path,
+                &p.legal,
+                &logits[k * NUM_ACTIONS..(k + 1) * NUM_ACTIONS],
+                values[k],
+                scfg,
+                &mut self.rng,
+            );
+        }
+    }
+}
+
+pub struct SelfPlay {
+    slots: Vec<Slot>,
+    pub cfg: SelfPlayConfig,
+    noisy: SearchConfig,
+    plain: SearchConfig,
+    counts: Vec<usize>,
+}
+
+impl SelfPlay {
+    pub fn new(num_games: usize, cfg: SelfPlayConfig) -> Self {
+        let mut noisy = cfg.search.clone();
+        noisy.add_noise = true;
+        let mut plain = cfg.search.clone();
+        plain.add_noise = false;
+        let slots = (0..num_games)
+            .map(|i| Slot::new(cfg.seed.wrapping_mul(1_000_003).wrapping_add(i as u64 * 7919 + 1)))
+            .collect();
+        SelfPlay { slots, cfg, noisy, plain, counts: Vec::new() }
+    }
+
+    /// Collect leaves from every game. Returns the concatenated input planes
+    /// (`count * NUM_PLANES * 81` floats).
+    pub fn prepare(&mut self) -> Vec<f32> {
+        let (cfg, noisy, plain) = (&self.cfg, &self.noisy, &self.plain);
+        self.slots.par_iter_mut().for_each(|s| s.gather(cfg, noisy, plain));
+        self.counts = self.slots.iter().map(|s| s.pending.len()).collect();
+        let total: usize = self.counts.iter().sum();
+        let mut out = Vec::with_capacity(total * FEAT_LEN);
+        for s in &self.slots {
+            out.extend_from_slice(&s.feat);
+        }
+        out
+    }
+
+    /// Feed back network outputs for the batch returned by the last `prepare`.
+    pub fn apply(&mut self, logits: &[f32], values: &[f32]) -> Result<(), String> {
+        let total: usize = self.counts.iter().sum();
+        if values.len() != total || logits.len() != total * NUM_ACTIONS {
+            return Err(format!(
+                "expected {total} values and {} logits, got {} and {}",
+                total * NUM_ACTIONS,
+                values.len(),
+                logits.len()
+            ));
+        }
+        let mut offsets = Vec::with_capacity(self.counts.len());
+        let mut off = 0;
+        for &c in &self.counts {
+            offsets.push(off);
+            off += c;
+        }
+        let (noisy, plain) = (&self.noisy, &self.plain);
+        self.slots.par_iter_mut().zip(offsets.par_iter()).zip(self.counts.par_iter()).for_each(|((s, &o), &c)| {
+            s.apply(&logits[o * NUM_ACTIONS..(o + c) * NUM_ACTIONS], &values[o..o + c], noisy, plain)
+        });
+        self.counts.clear();
+        Ok(())
+    }
+
+    pub fn take_samples(&mut self) -> Vec<Sample> {
+        let mut out = Vec::new();
+        for s in &mut self.slots {
+            out.append(&mut s.samples);
+        }
+        out
+    }
+
+    pub fn take_results(&mut self) -> Vec<GameResult> {
+        let mut out = Vec::new();
+        for s in &mut self.slots {
+            out.append(&mut s.results);
+        }
+        out
+    }
+
+    pub fn num_games(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+/// A single search tree for analysis / playing, with batched leaf evaluation.
+pub struct Searcher {
+    pub tree: Tree,
+    pub cfg: SearchConfig,
+    pending: Vec<Pending>,
+    rng: SmallRng,
+}
+
+impl Searcher {
+    pub fn new(cfg: SearchConfig, seed: u64) -> Self {
+        Searcher { tree: Tree::new(State::new()), cfg, pending: Vec::new(), rng: SmallRng::seed_from_u64(seed) }
+    }
+
+    pub fn set_position(&mut self, st: State) {
+        self.pending.clear();
+        self.tree.reset(st);
+    }
+
+    /// Start a fresh search from the position after `action`.
+    pub fn advance(&mut self, action: Action) {
+        let st = self.tree.root().state.applied(action);
+        self.set_position(st);
+    }
+
+    /// Collect up to `max_leaves` leaves. Returns their input planes.
+    pub fn prepare(&mut self, max_leaves: usize) -> Vec<f32> {
+        assert!(self.pending.is_empty(), "apply() must be called after prepare()");
+        let mut feat = Vec::new();
+        if self.tree.root().state.winner().is_some() {
+            return feat;
+        }
+        let mut attempts = 0;
+        while self.pending.len() < max_leaves && attempts < max_leaves * 4 + 8 {
+            attempts += 1;
+            match self.tree.select(&self.cfg) {
+                Selection::Eval { node, path } => {
+                    let st = self.tree.nodes[node as usize].state;
+                    let off = feat.len();
+                    feat.resize(off + FEAT_LEN, 0.0);
+                    let mut legal = Vec::with_capacity(140);
+                    st.encode(&mut feat[off..], &mut legal);
+                    self.pending.push(Pending { node, path, legal });
+                }
+                Selection::Terminal => {}
+                Selection::Collision => {
+                    // With few visits collisions are common; stop early.
+                    if self.pending.len() * 2 >= max_leaves || attempts > max_leaves {
+                        break;
+                    }
+                }
+            }
+        }
+        feat
+    }
+
+    pub fn apply(&mut self, logits: &[f32], values: &[f32]) -> Result<(), String> {
+        let n = self.pending.len();
+        if values.len() != n || logits.len() != n * NUM_ACTIONS {
+            return Err(format!("expected {n} evaluations, got {}", values.len()));
+        }
+        for (k, p) in self.pending.drain(..).enumerate() {
+            self.tree.expand(
+                p.node,
+                &p.path,
+                &p.legal,
+                &logits[k * NUM_ACTIONS..(k + 1) * NUM_ACTIONS],
+                values[k],
+                &self.cfg,
+                &mut self.rng,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selfplay_runs_with_uniform_net() {
+        let cfg = SelfPlayConfig { full_visits: 16, fast_visits: 4, max_plies: 60, leaves_per_game: 2, ..Default::default() };
+        let mut sp = SelfPlay::new(8, cfg);
+        let mut finished = 0;
+        for _ in 0..3000 {
+            let feats = sp.prepare();
+            let n = feats.len() / FEAT_LEN;
+            assert!(n > 0);
+            let logits = vec![0.0; n * NUM_ACTIONS];
+            let values = vec![0.0; n];
+            sp.apply(&logits, &values).unwrap();
+            finished += sp.take_results().len();
+            let samples = sp.take_samples();
+            for s in &samples {
+                let total: f32 = s.policy.iter().sum();
+                assert!((total - 1.0).abs() < 1e-4);
+                assert!(s.z == 1.0 || s.z == -1.0 || s.z == 0.0);
+            }
+            if finished >= 8 {
+                break;
+            }
+        }
+        assert!(finished >= 8, "only {finished} games finished");
+    }
+}
