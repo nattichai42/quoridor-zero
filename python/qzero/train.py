@@ -112,31 +112,75 @@ class ReplayBuffer:
 # ---------------------------------------------------------------------------
 
 
-def run_selfplay(sp: SelfPlay, evaluator: Evaluator, target_samples: int, log_every: float = 30.0):
+def run_selfplay(groups: list[SelfPlay], evaluator: Evaluator, target_samples: int, log_every: float = 30.0):
+    """Play until `target_samples` new training samples exist.
+
+    With two groups the CPU work of one group (tree search in Rust, which
+    releases the GIL) overlaps with the network evaluation of the other.
+    """
     planes_l, policy_l, z_l, q_l = [], [], [], []
     results = []
-    n = evals = 0
+    counts = {"n": 0, "evals": 0}
     start = last = time.time()
-    while n < target_samples:
-        planes = sp.prepare()
-        logits, values = evaluator(planes)
-        sp.apply(logits, values)
-        evals += len(planes)
+
+    def collect(sp: SelfPlay) -> None:
         f, p, z, q = sp.take_samples()
         if len(z):
             planes_l.append(f)
             policy_l.append(p)
             z_l.append(z)
             q_l.append(q)
-            n += len(z)
+            counts["n"] += len(z)
         results.extend(sp.take_results())
-        if time.time() - last > log_every:
-            last = time.time()
-            rate = evals / (last - start)
-            print(f"  self-play: {n}/{target_samples} samples, {len(results)} games, {rate:,.0f} evals/s", flush=True)
+
+    def step(sp: SelfPlay, out) -> np.ndarray:
+        sp.apply(*out)
+        return sp.prepare()
+
+    if len(groups) == 1:
+        sp = groups[0]
+        while counts["n"] < target_samples:
+            planes = sp.prepare()
+            sp.apply(*evaluator(planes))
+            counts["evals"] += len(planes)
+            collect(sp)
+            if time.time() - last > log_every:
+                last = time.time()
+                print(f"  self-play: {counts['n']}/{target_samples} samples, {len(results)} games, "
+                      f"{counts['evals'] / (last - start):,.0f} evals/s", flush=True)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            cur = 0
+            planes = groups[0].prepare()
+            fut = ex.submit(groups[1].prepare)
+            while True:
+                out = evaluator(planes)  # GPU works on group `cur` ...
+                counts["evals"] += len(planes)
+                planes = fut.result()  # ... while the other group searched
+                other = 1 - cur
+                collect(groups[other])
+                fut = ex.submit(step, groups[cur], out)
+                cur = other
+                if counts["n"] >= target_samples:
+                    break
+                if time.time() - last > log_every:
+                    last = time.time()
+                    print(f"  self-play: {counts['n']}/{target_samples} samples, {len(results)} games, "
+                          f"{counts['evals'] / (last - start):,.0f} evals/s", flush=True)
+            # Leave both groups idle and fully applied: finish the in-flight step,
+            # then evaluate and apply the batch we are holding.
+            pending = fut.result()
+            collect(groups[1 - cur])
+            groups[cur].apply(*evaluator(planes))
+            collect(groups[cur])
+            # The other group has a prepared batch waiting; evaluate it too.
+            groups[1 - cur].apply(*evaluator(pending))
+            collect(groups[1 - cur])
     elapsed = time.time() - start
     data = tuple(np.concatenate(x) for x in (planes_l, policy_l, z_l, q_l))
-    return data, results, evals, elapsed
+    return data, results, counts["evals"], elapsed
 
 
 def generate_bootstrap(games: int, rng: np.random.Generator, max_plies: int = 200):
@@ -256,6 +300,8 @@ def main(argv=None) -> None:
     ]:
         ap.add_argument("--" + name.replace("_", "-"), dest=name, type=typ, default=None)
     ap.add_argument("--compile", action="store_true", default=None, help="torch.compile the network (CUDA)")
+    ap.add_argument("--pipeline", dest="pipeline", action=argparse.BooleanOptionalAction, default=None,
+                    help="overlap tree search and network evaluation with two game groups (default: on for CUDA)")
     ap.add_argument("--no-adjudicate", dest="adjudicate", action="store_false", default=None,
                     help="score games that hit --max-plies as draws instead of giving them to the race leader")
     args = ap.parse_args(argv)
@@ -316,21 +362,28 @@ def main(argv=None) -> None:
     if loaded:
         print(f"Loaded {loaded} samples from {len(data_files)} data files")
 
-    sp = SelfPlay(
-        cfg["games"],
-        full_visits=cfg["full_visits"],
-        fast_visits=cfg["fast_visits"],
-        full_prob=cfg["full_prob"],
-        temp_plies=cfg["temp_plies"],
-        temperature=cfg["temperature"],
-        max_plies=cfg["max_plies"],
-        adjudicate=cfg.get("adjudicate", True),
-        leaves_per_game=cfg["leaves_per_game"],
-        cpuct=cfg["cpuct"],
-        dirichlet_alpha_total=cfg["dirichlet_alpha_total"],
-        dirichlet_frac=cfg["dirichlet_frac"],
-        seed=cfg["seed"] * 1000 + iteration,
-    )
+    pipeline = cfg.get("pipeline")
+    if pipeline is None:
+        pipeline = device.type == "cuda"
+    n_groups = 2 if pipeline and cfg["games"] >= 2 else 1
+    groups = [
+        SelfPlay(
+            cfg["games"] // n_groups,
+            full_visits=cfg["full_visits"],
+            fast_visits=cfg["fast_visits"],
+            full_prob=cfg["full_prob"],
+            temp_plies=cfg["temp_plies"],
+            temperature=cfg["temperature"],
+            max_plies=cfg["max_plies"],
+            adjudicate=cfg.get("adjudicate", True),
+            leaves_per_game=cfg["leaves_per_game"],
+            cpuct=cfg["cpuct"],
+            dirichlet_alpha_total=cfg["dirichlet_alpha_total"],
+            dirichlet_frac=cfg["dirichlet_frac"],
+            seed=(cfg["seed"] * 1000 + iteration) * 2 + g,
+        )
+        for g in range(n_groups)
+    ]
 
     if iteration == 0 and cfg.get("bootstrap_games", 0) > 0 and not (run / "data" / "bootstrap.npz").exists():
         t0 = time.time()
@@ -352,7 +405,7 @@ def main(argv=None) -> None:
     while iteration < end:
         iteration += 1
         t0 = time.time()
-        (planes, policy, z, q), results, evals, sp_time = run_selfplay(sp, evaluator, cfg["samples_per_iter"])
+        (planes, policy, z, q), results, evals, sp_time = run_selfplay(groups, evaluator, cfg["samples_per_iter"])
         np.savez_compressed(run / "data" / f"iter_{iteration:04d}.npz", planes=planes.astype(np.float16),
                  policy=policy.astype(np.float16), z=z, q=q)
         buf.add(planes, policy, z, q)
