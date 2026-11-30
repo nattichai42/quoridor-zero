@@ -46,6 +46,15 @@ cargo test --release --no-default-features
 python -m pytest -q tests
 ```
 
+## Try it right away
+
+A small network from the CPU reference run is included, so the analysis board
+works before you train anything (it is weak; train your own for real strength):
+
+```bash
+qzero-engine --model models/qzero-cpu-iter30.pt
+```
+
 ## Training
 
 Training is one command. It runs in a directory that holds the config,
