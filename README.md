@@ -110,6 +110,18 @@ runs/main/data/iter_*.npz    self-play samples (reloaded on resume)
 runs/main/log.jsonl          per-iteration metrics
 ```
 
+### Stopping and resuming
+
+Training can stop at any moment without losing work. It ends the current iteration early, keeps
+the self-play games finished so far, trains on them, saves and exits. Rerunning the same command
+resumes. To ask for a stop:
+
+* press **Ctrl+C** once (twice aborts immediately), or create the file `runs/<name>/STOP`;
+* for remote sessions (Kaggle): start with `--stop-url <url of a text file>` and change that file's
+  text. The Kaggle notebook watches [`control/STOP`](control/STOP) in this repository.
+
+With `--max-hours H` the last iteration is shortened to fit in H hours instead of being skipped.
+
 ### Free training on Kaggle
 
 [`notebooks/kaggle_train.ipynb`](notebooks/kaggle_train.ipynb) trains on Kaggle's free GPU
@@ -121,6 +133,8 @@ runs/main/log.jsonl          per-iteration metrics
 3. **Save Version → Save & Run All (Commit)**. It trains for `MAX_HOURS` (8.5 by default) in the
    background, then saves the run and `models/<run>-latest.pt` as the version's output.
 4. Next session: **Add Input → Your Work → Notebooks →** this notebook, then commit again; it resumes.
+5. To end a session early **without losing its progress**, don't press Kaggle's Stop button (a cancelled
+   version keeps no output): edit [`control/STOP`](control/STOP) on GitHub instead (see above).
 
 The trainer flags that make this work are usable anywhere: `--max-hours H` stops after the last iteration
 that fits in H hours, and `--prune-data` deletes self-play files that have left the replay window.

@@ -28,7 +28,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ._core import SelfPlay
+from ._core import NUM_ACTIONS, NUM_PLANES, SelfPlay
+from .control import StopControl
 from .net import (
     INFER_MODES,
     Evaluator,
@@ -159,13 +160,17 @@ class GpuMonitor:
         return sum(self.samples) / len(self.samples) if self.samples else None
 
 
-def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, log_every: float = 30.0):
+def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, log_every: float = 30.0,
+                 should_stop=None, deadline: float | None = None):
     """Play until `target_samples` new training samples exist.
 
     `groups[i]` is evaluated by `evaluators[i]`. With more than one group, each
     group runs in its own thread: tree search (Rust, releases the GIL) of one
     group overlaps with network evaluation of the others, and groups assigned
     to different GPUs evaluate in parallel.
+
+    Stops early (keeping what was played so far) when `should_stop()` returns
+    true or the wall-clock time passes `deadline`.
 
     Returns (data, results, evals, elapsed, timing) where timing holds the
     fraction of worker time spent waiting on the network vs. searching.
@@ -207,6 +212,12 @@ def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, 
             errors.append(e)
             stop.set()
 
+    def poll_stop() -> None:
+        if not stop.is_set() and (
+            (should_stop is not None and should_stop()) or (deadline is not None and time.time() >= deadline)
+        ):
+            stop.set()
+
     def progress() -> None:
         el = time.time() - start
         print(f"  self-play: {tot['n']}/{target_samples} samples, {len(results)} games, "
@@ -219,6 +230,7 @@ def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, 
         t.start()
         while t.is_alive():
             t.join(timeout=1.0)
+            poll_stop()
             if time.time() - last > log_every and t.is_alive():
                 last = time.time()
                 progress()
@@ -229,6 +241,7 @@ def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, 
         last = start
         while any(t.is_alive() for t in threads):
             threads[0].join(timeout=1.0)
+            poll_stop()
             if time.time() - last > log_every and any(t.is_alive() for t in threads):
                 last = time.time()
                 progress()
@@ -239,7 +252,11 @@ def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, 
     elapsed = time.time() - start
     busy = tot["net_s"] + tot["search_s"]
     timing = {"net_frac": tot["net_s"] / busy if busy else 0.0, "search_frac": tot["search_s"] / busy if busy else 0.0}
-    data = tuple(np.concatenate(x) for x in (planes_l, policy_l, z_l, q_l))
+    if z_l:
+        data = tuple(np.concatenate(x) for x in (planes_l, policy_l, z_l, q_l))
+    else:
+        data = (np.zeros((0, NUM_PLANES, 9, 9), np.float32), np.zeros((0, NUM_ACTIONS), np.float32),
+                np.zeros(0, np.float32), np.zeros(0, np.float32))
     return data, results, tot["evals"], elapsed, timing
 
 
@@ -333,7 +350,7 @@ def evaluate_vs(model, device, opponent: str, games: int, visits: int, seed: int
 
 
 # Flags that only affect the current invocation and are not saved in config.json.
-SESSION_ONLY = ("run", "preset", "max_hours", "prune_data")
+SESSION_ONLY = ("run", "preset", "max_hours", "prune_data", "stop_url")
 
 
 def prune_data(run: Path, window: int) -> int:
@@ -386,6 +403,9 @@ def main(argv=None) -> None:
     ap.add_argument("--compile", action="store_true", default=None, help="torch.compile the network (CUDA)")
     ap.add_argument("--max-hours", dest="max_hours", type=float, default=None,
                     help="stop after the last iteration that fits in this many hours (for time-limited sessions)")
+    ap.add_argument("--stop-url", dest="stop_url", default=None,
+                    help="URL of a small text file; changing its text stops the run gracefully "
+                         "(e.g. control/STOP in the GitHub repository, for Kaggle)")
     ap.add_argument("--prune-data", dest="prune_data", action="store_true", default=None,
                     help="delete self-play files that have left the replay window (saves disk)")
     ap.add_argument("--pipeline", dest="pipeline", action=argparse.BooleanOptionalAction, default=None,
@@ -533,23 +553,35 @@ def main(argv=None) -> None:
             flush=True,
         )
 
+    stop = StopControl(run / "STOP", args.stop_url)
+    if args.stop_url:
+        print(f"Stop switch: change the text at {args.stop_url} to stop gracefully", flush=True)
     end = iteration + cfg["iterations"]
-    last_iter_s = 0.0
+    reserve = 300.0  # seconds kept for training, saving and evaluation after self-play
     while iteration < end:
+        if stop.check():
+            print("Stopped before starting a new iteration. Checkpoint is saved; rerun to resume.", flush=True)
+            break
+        deadline = None
         if args.max_hours is not None:
-            used = time.time() - session_start
-            if used + 1.15 * last_iter_s > args.max_hours * 3600:
-                print(
-                    f"Stopping: {used / 3600:.2f} h used, next iteration (~{last_iter_s / 60:.0f} min) "
-                    f"would exceed --max-hours {args.max_hours}. Checkpoint is saved; rerun to resume.",
-                    flush=True,
-                )
+            deadline = session_start + args.max_hours * 3600 - reserve
+            if time.time() > deadline - 120:
+                used = (time.time() - session_start) / 3600
+                print(f"Stopping: {used:.2f} h used of --max-hours {args.max_hours}. "
+                      "Checkpoint is saved; rerun to resume.", flush=True)
                 break
         iteration += 1
         t0 = time.time()
         monitor = GpuMonitor(devices)
-        (planes, policy, z, q), results, evals, sp_time, timing = run_selfplay(groups, evaluators, cfg["samples_per_iter"])
+        (planes, policy, z, q), results, evals, sp_time, timing = run_selfplay(
+            groups, evaluators, cfg["samples_per_iter"], should_stop=stop.check, deadline=deadline
+        )
         gpu_util = monitor.stop()
+        cut_short = len(z) < cfg["samples_per_iter"]
+        if len(z) == 0:
+            iteration -= 1
+            print("Stopped before any new samples were produced. Checkpoint is saved; rerun to resume.", flush=True)
+            break
         np.savez_compressed(run / "data" / f"iter_{iteration:04d}.npz", planes=planes.astype(np.float16),
                  policy=policy.astype(np.float16), z=z, q=q)
         buf.add(planes, policy, z, q)
@@ -589,7 +621,9 @@ def main(argv=None) -> None:
             "train_s": train_time,
             **losses,
         }
-        if cfg["eval_every"] > 0 and iteration % cfg["eval_every"] == 0:
+        if cut_short:
+            record["partial"] = True
+        if cfg["eval_every"] > 0 and iteration % cfg["eval_every"] == 0 and not cut_short:
             r = evaluate_vs(model, device, cfg["eval_opponent"], cfg["eval_games"], cfg["eval_visits"], seed=iteration)
             record["eval"] = {"opponent": cfg["eval_opponent"], **r}
         record["total_s"] = time.time() - t0
@@ -607,10 +641,18 @@ def main(argv=None) -> None:
         if "eval" in record:
             e = record["eval"]
             msg += f" | vs {e['opponent']}: {e['wins']}W {e['losses']}L {e['draws']}D (Elo {e['elo']:+.0f})"
+        if cut_short:
+            msg += f" | ended early with {len(z)} samples"
         print(msg, flush=True)
-        last_iter_s = time.time() - t0
+        # Keep enough time after self-play for training (+ evaluation) and saving.
+        # (The largest value seen is kept, so iterations with an evaluation are covered.)
+        reserve = max(reserve, 1.5 * (time.time() - t0 - sp_time) + 120.0)
         if args.prune_data:
             prune_data(run, cfg["window"])
+        if cut_short:
+            why = stop.reason or "time limit (--max-hours)"
+            print(f"Stopped ({why}). Checkpoint is saved; rerun to resume.", flush=True)
+            break
 
 
 if __name__ == "__main__":

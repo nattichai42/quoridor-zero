@@ -136,3 +136,49 @@ def test_engine_ponderlimit_and_reuse():
     eng.handle("go")  # the tree already holds >= 300 visits: answers immediately
     eng.wait()
     assert any(l.startswith("bestmove") for l in out)
+
+
+def test_stop_control_file_and_url(tmp_path):
+    import functools
+    import http.server
+    import threading
+
+    from qzero.control import StopControl
+
+    # Stop file: a leftover file is ignored, a new one stops (and is removed).
+    f = tmp_path / "STOP"
+    f.write_text("old")
+    sc = StopControl(stop_file=f, handle_signals=False)
+    assert not f.exists() and not sc.check()
+    f.write_text("now")
+    assert sc.check() and not f.exists()
+
+    # Stop URL served locally.
+    web = tmp_path / "web"
+    web.mkdir()
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(web))
+    handler.log_message = lambda *a: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}/STOP"
+    try:
+        (web / "STOP").write_text("running")
+        sc = StopControl(stop_url=url, poll_seconds=0, handle_signals=False)
+        assert not sc.check()  # same text as at start
+        (web / "STOP").write_text("stop please")
+        assert sc.check()
+        # File missing at start, created later -> stop.
+        (web / "STOP").unlink()
+        sc = StopControl(stop_url=url, poll_seconds=0, handle_signals=False)
+        assert not sc.check()
+        (web / "STOP").write_text("x")
+        assert sc.check()
+        # Unreachable at start: the first answer becomes the baseline (no false stop).
+        sc = StopControl(stop_url="http://127.0.0.1:9/STOP", poll_seconds=0, handle_signals=False)
+        sc.stop_url = url
+        assert not sc.check()
+        assert not sc.check()
+        (web / "STOP").write_text("changed")
+        assert sc.check()
+    finally:
+        srv.shutdown()
