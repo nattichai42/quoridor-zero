@@ -10,6 +10,7 @@ use crate::game::*;
 use crate::mcts::*;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 pub const FEAT_LEN: usize = NUM_PLANES * NSQ;
@@ -266,7 +267,10 @@ impl SelfPlay {
     /// (`count * NUM_PLANES * 81` floats).
     pub fn prepare(&mut self) -> Vec<f32> {
         let (cfg, noisy, plain) = (&self.cfg, &self.noisy, &self.plain);
+        #[cfg(feature = "parallel")]
         self.slots.par_iter_mut().for_each(|s| s.gather(cfg, noisy, plain));
+        #[cfg(not(feature = "parallel"))]
+        self.slots.iter_mut().for_each(|s| s.gather(cfg, noisy, plain));
         self.counts = self.slots.iter().map(|s| s.pending.len()).collect();
         let total: usize = self.counts.iter().sum();
         let mut out = Vec::with_capacity(total * FEAT_LEN);
@@ -294,9 +298,13 @@ impl SelfPlay {
             off += c;
         }
         let (noisy, plain) = (&self.noisy, &self.plain);
-        self.slots.par_iter_mut().zip(offsets.par_iter()).zip(self.counts.par_iter()).for_each(|((s, &o), &c)| {
+        let work = |((s, &o), &c): ((&mut Slot, &usize), &usize)| {
             s.apply(&logits[o * NUM_ACTIONS..(o + c) * NUM_ACTIONS], &values[o..o + c], noisy, plain)
-        });
+        };
+        #[cfg(feature = "parallel")]
+        self.slots.par_iter_mut().zip(offsets.par_iter()).zip(self.counts.par_iter()).for_each(work);
+        #[cfg(not(feature = "parallel"))]
+        self.slots.iter_mut().zip(offsets.iter()).zip(self.counts.iter()).for_each(work);
         self.counts.clear();
         Ok(())
     }

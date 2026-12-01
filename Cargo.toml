@@ -10,15 +10,20 @@ name = "_core"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["python"]
-python = ["dep:pyo3", "dep:numpy"]
+default = ["python", "parallel"]
+python = ["dep:pyo3", "dep:numpy", "parallel"]
+# Multi-threaded self-play (rayon). Off for the WebAssembly build.
+parallel = ["dep:rayon"]
 
 [dependencies]
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py39"], optional = true }
 numpy = { version = "0.23", optional = true }
 rand = { version = "0.8", features = ["small_rng"] }
 rand_distr = "0.4"
-rayon = "1.10"
+rayon = { version = "1.10", optional = true }
+
+[workspace]
+members = ["wasm"]
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,5 @@
+# Netlify / Cloudflare Pages: cross-origin isolation lets the in-browser engine
+# use several CPU threads when WebGPU is not available.
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp

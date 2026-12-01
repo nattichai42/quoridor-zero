@@ -236,6 +236,46 @@ named after the square at its lower-left plus `h`/`v`: `e3h` blocks e3↔e4 and
 f3↔f4; `e3v` blocks e3↔f3 and e4↔f4. Glendenning notation is the same with
 the rank one higher (`e4h`).
 
+## Website: the engine in your browser
+
+The same board runs as a static website with the whole engine inside the browser tab: tree search
+compiled from Rust to WebAssembly (`wasm/`), the network run by
+[onnxruntime-web](https://onnxruntime.ai/) on the GPU via WebGPU, or on the CPU otherwise. No server,
+free hosting.
+
+**Publish on GitHub Pages (automatic):** in the repository, *Settings → Pages → Source:
+GitHub Actions*. Every push to `main` that touches the site rebuilds and publishes it
+(`.github/workflows/pages.yml`) at `https://<user>.github.io/quoridor-zero/`.
+
+**Update the network on the site:** each Kaggle session saves `models/<run>-latest.onnx`; upload it
+to the repository as `web/model.onnx` (on GitHub: open `web/`, *Add file → Upload files*). Or export
+any checkpoint yourself:
+
+```bash
+qzero-export --model runs/main/latest.pt --out web/model.onnx --verify
+```
+
+**Speed:** the `gpu`-preset network (3.1M parameters) needs WebGPU to be quick (current Chrome,
+Edge and Safari have it). Without it the CPU path runs about 50 searches per second on one thread,
+so the board lowers its default visits per move to 200. Hosts that can send cross-origin-isolation
+headers (Netlify, Cloudflare Pages; `web/_headers` is included) let it use several CPU threads,
+about 2× faster with 4 cores. GitHub Pages cannot send these headers. For Netlify, download the
+`site` artifact from a workflow run and drag the folder onto Netlify.
+
+**Build locally:**
+
+```bash
+rustup target add wasm32-unknown-unknown
+```
+
+```bash
+cargo install wasm-bindgen-cli --version 0.2.100 --locked
+```
+
+```bash
+bash scripts/build_web.sh && python3 -m http.server -d dist 8000
+```
+
 ## Python API
 
 ```python
@@ -267,4 +307,7 @@ for m in search.top_moves(3):
 | `python/qzero/train.py` | training loop, replay buffer, warm start |
 | `python/qzero/evaluate.py` | matches and Elo estimates |
 | `python/qzero/engine.py`, `server.py` | protocol and WebSocket/stdio server |
-| `python/qzero/web/index.html` | local analysis board |
+| `python/qzero/web/index.html` | analysis board (talks to the Python server or the in-browser engine) |
+| `wasm/` | WebAssembly bindings of the Rust core for the website |
+| `web/engine-worker.js` | in-browser engine: WebAssembly search + onnxruntime-web network |
+| `python/qzero/export.py` | checkpoint → ONNX export for the website |

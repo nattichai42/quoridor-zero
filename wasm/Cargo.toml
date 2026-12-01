@@ -1,0 +1,16 @@
+[package]
+name = "qzero-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "QZero search core compiled to WebAssembly for the browser engine"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+qzero_core = { package = "qzero-core", path = "..", default-features = false }
+wasm-bindgen = "=0.2.100"
+# rand needs a randomness source on wasm32-unknown-unknown even though we seed it ourselves.
+getrandom = { version = "0.2", features = ["js"] }

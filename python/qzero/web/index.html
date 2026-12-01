@@ -155,14 +155,49 @@ function current() {
 }
 
 // ---------------------------------------------------------------- engine link
-let ws = null;
-function send(line) { if (ws && ws.readyState === 1) ws.send(line); }
-function connect() {
+// Two ways to reach the engine, same protocol:
+//  * the static website ships engine-worker.js: search + network run in this browser tab;
+//  * served by `qzero-engine`: a WebSocket to the Python server.
+let ws = null, worker = null;
+function send(line) {
+  if (worker) worker.postMessage(line);
+  else if (ws && ws.readyState === 1) ws.send(line);
+}
+function setStatus(on, text) { $("dot").classList.toggle("on", on); $("conn").textContent = text; }
+function connectWs() {
   const url = (location.protocol === "https:" ? "wss://" : "ws://") + (location.host || "127.0.0.1:8765") + "/";
   ws = new WebSocket(url);
-  ws.onopen = () => { $("dot").classList.add("on"); $("conn").textContent = "engine connected"; send("setoption name notation value official"); sync(); };
-  ws.onclose = () => { $("dot").classList.remove("on"); $("conn").textContent = "disconnected — retrying"; setTimeout(connect, 1500); };
+  ws.onopen = () => { setStatus(true, "engine connected"); send("setoption name notation value official"); sync(); };
+  ws.onclose = () => { setStatus(false, "disconnected — retrying"); setTimeout(connectWs, 1500); };
   ws.onmessage = (e) => String(e.data).split("\n").forEach(onLine);
+}
+function startWorker() {
+  setStatus(false, "loading engine…");
+  let visitsTouched = false;
+  $("visits").addEventListener("input", () => { visitsTouched = true; });
+  worker = new Worker("engine-worker.js", { type: "module" });
+  worker.onerror = (e) => setStatus(false, "engine failed to load: " + (e.message || "see console"));
+  worker.onmessage = (e) => {
+    const line = String(e.data);
+    if (line.startsWith("ready ")) {
+      const b = line.split(" ")[1];
+      if (b === "failed") { setStatus(false, "engine failed to load (see console)"); return; }
+      setStatus(true, "in-browser engine · " + (b === "webgpu" ? "GPU (WebGPU)" : "CPU (WebAssembly)"));
+      // A browser CPU is much slower than a GPU: pick a default that keeps moves snappy.
+      if (!visitsTouched) $("visits").value = b === "webgpu" ? 800 : 200;
+      send("setoption name notation value official");
+      sync();
+      return;
+    }
+    onLine(line);
+  };
+}
+async function connect() {
+  let hasWorker = false;
+  if (location.protocol !== "file:") {
+    try { hasWorker = (await fetch("engine-worker.js", { method: "HEAD", cache: "no-store" })).ok; } catch (e) { /* no worker */ }
+  }
+  if (hasWorker) startWorker(); else connectWs();
 }
 function onLine(line) {
   if (line.startsWith("legalmoves")) {
