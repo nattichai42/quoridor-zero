@@ -48,11 +48,14 @@ python -m pytest -q tests
 
 ## Try it right away
 
-A small network from the CPU reference run is included, so the analysis board
-works before you train anything (it is weak; train your own for real strength):
+Two networks are included, so the analysis board works before you train anything:
+
+* `models/kaggle-main-iter26.pt`: 10×128, 26 iterations (~62k self-play games) on Kaggle's free T4;
+  this is the one on the website;
+* `models/qzero-cpu-iter30.pt`: the tiny 4×48 network from the CPU reference run.
 
 ```bash
-qzero-engine --model models/qzero-cpu-iter30.pt
+qzero-engine --model models/kaggle-main-iter26.pt
 ```
 
 ## Training
