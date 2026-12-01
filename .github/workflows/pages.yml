@@ -7,7 +7,7 @@ name: Website
 on:
   push:
     branches: [main]
-    paths: ["web/**", "wasm/**", "src/**", "python/qzero/web/**", "scripts/build_web.sh", "Cargo.*", ".github/workflows/pages.yml"]
+    paths: ["web/**", "wasm/**", "src/**", "python/qzero/web/**", "scripts/build_web.sh", "scripts/web_models.py", "Cargo.*", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
@@ -29,6 +29,11 @@ jobs:
           rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
           rustup default stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tools for the fp16 / int8 network variants
+        run: pip install numpy onnx onnxruntime onnxconverter-common
       - name: wasm-bindgen CLI (must match the crate version)
         run: |
           set -u
@@ -47,7 +52,7 @@ jobs:
           echo "Falling back to building wasm-bindgen-cli from source"
           cargo install wasm-bindgen-cli --version "$V" --locked
       - name: Build site
-        run: bash scripts/build_web.sh
+        run: bash scripts/build_web.sh && cat dist/model-report.json
       - uses: actions/upload-artifact@v4
         with:
           name: site

@@ -192,14 +192,16 @@ function startWorker() {
   setLimits("browser", 100000);
   let visitsTouched = false;
   $("visits").addEventListener("input", () => { visitsTouched = true; });
-  worker = new Worker("engine-worker.js", { type: "module" });
+  // Query parameters (e.g. ?backend=wasm&model=int8) are passed on for testing.
+  worker = new Worker("engine-worker.js" + location.search, { type: "module" });
   worker.onerror = (e) => setStatus(false, "engine failed to load: " + (e.message || "see console"));
   worker.onmessage = (e) => {
     const line = String(e.data);
     if (line.startsWith("ready ")) {
-      const b = line.split(" ")[1];
+      const parts = line.split(" ");
+      const b = parts[1];
       if (b === "failed") { setStatus(false, "engine failed to load (see console)"); return; }
-      setStatus(true, "in-browser engine · " + (b === "webgpu" ? "GPU (WebGPU)" : "CPU (WebAssembly)"));
+      setStatus(true, "in-browser engine · " + (parts.slice(2).join(" ") || b));
       // A browser CPU is much slower than a GPU: pick a default that keeps moves snappy.
       if (!visitsTouched) $("visits").value = b === "webgpu" ? 800 : 200;
       send("setoption name notation value official");
@@ -218,6 +220,7 @@ async function connect() {
   if (hasWorker) startWorker(); else connectWs();
 }
 function onLine(line) {
+  if (line.startsWith("log ")) { console.log(line); return; }
   if (line.startsWith("legalmoves")) {
     legal = new Set(line.split(" ").slice(1).filter(Boolean));
     awaitingLegal = false;

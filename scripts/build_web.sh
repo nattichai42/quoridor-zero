@@ -27,5 +27,17 @@ cp python/qzero/web/index.html "$OUT/index.html"
 cp web/engine-worker.js "$OUT/engine-worker.js"
 cp "$MODEL" "$OUT/model.onnx"
 cp web/_headers "$OUT/_headers"
+cp web/coi-serviceworker.min.js "$OUT/coi-serviceworker.min.js"
+# Cross-origin isolation on hosts that cannot send headers (GitHub Pages): the service
+# worker must load before anything else on the page.
+sed -i 's|<head>|<head>\n<script src="coi-serviceworker.min.js"></script>|' "$OUT/index.html"
+# Smaller/faster network variants (fp16 for WebGPU, int8 for CPU) + reference outputs.
+PY="${PYTHON:-python3}"
+if "$PY" -c "import onnx, onnxruntime, onnxconverter_common" 2>/dev/null; then
+  "$PY" -W ignore scripts/web_models.py "$OUT/model.onnx" "$OUT" --calibration web/calibration.npz > "$OUT/model-report.log"
+  echo "Network variants: $(ls "$OUT"/model*.onnx | xargs -n1 basename | tr '\n' ' ')"
+else
+  echo "Note: onnx/onnxruntime/onnxconverter-common not installed; shipping only model.onnx" >&2
+fi
 touch "$OUT/.nojekyll"
 echo "Built $OUT/ ($(du -sh "$OUT" | cut -f1)): index.html, engine-worker.js, pkg/, model.onnx"

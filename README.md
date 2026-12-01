@@ -287,12 +287,27 @@ any checkpoint yourself:
 qzero-export --model runs/main/latest.pt --out web/model.onnx --verify
 ```
 
-**Speed:** the `gpu`-preset network (3.1M parameters) needs WebGPU to be quick (current Chrome,
-Edge and Safari have it). Without it the CPU path runs about 50 searches per second on one thread,
-so the board lowers its default visits per move to 200. Hosts that can send cross-origin-isolation
-headers (Netlify, Cloudflare Pages; `web/_headers` is included) let it use several CPU threads,
-about 2× faster with 4 cores. GitHub Pages cannot send these headers. For Netlify, download the
-`site` artifact from a workflow run and drag the folder onto Netlify.
+**Speed.** The site picks the fastest network version that works in the visitor's browser and checks
+it on load against reference outputs (`model-check.json`), falling back to the next one if it differs:
+
+| Order | Backend | Network file | Used when |
+|---|---|---|---|
+| 1 | WebGPU | `model-fp16.onnx` (6 MB) | the GPU supports `shader-f16` |
+| 2 | WebGPU | `model.onnx` (12 MB) | a real (not software) GPU, faster than the CPU path |
+| 3 | CPU | `model-int8.onnx` (3 MB) | otherwise |
+| 4 | CPU | `model.onnx` | if the 8-bit file is missing or fails its check |
+
+The fp16 and int8 files are generated from `web/model.onnx` by `scripts/web_models.py` during the
+build; the 8-bit network is calibrated on `web/calibration.npz` and only published if it agrees
+closely with the full network (`model-report.json`). With the 10×128 network, 8-bit agreed on the
+best move in 98% of positions and played 34–26 against the full network at equal visits.
+
+On the CPU path the network runs on several threads: GitHub Pages cannot send the cross-origin
+isolation headers that allow this, so the page loads
+[coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker), which adds them (the page reloads
+once on the first visit). Measured in headless Chrome on 4 cores: 45 visits/s before, 79 with threads,
+144 with threads and the 8-bit network. Append `?backend=wasm` or `?model=fp32|int8|fp16` to the URL
+to force a choice.
 
 **Build locally:**
 
@@ -302,6 +317,10 @@ rustup target add wasm32-unknown-unknown
 
 ```bash
 cargo install wasm-bindgen-cli --version 0.2.100 --locked
+```
+
+```bash
+pip install onnx onnxruntime onnxconverter-common
 ```
 
 ```bash

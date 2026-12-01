@@ -35,31 +35,109 @@ channel.port1.onmessage = () => wakers.shift()();
 const yieldToEvents = () => new Promise((resolve) => { wakers.push(resolve); channel.port2.postMessage(0); });
 const log = (level, msg) => post(`log ${level}: ${msg}`);
 
+// Network versions, best first. model-check.json holds reference outputs of the
+// full-precision network; a version is used only if it reproduces them closely.
+const CANDIDATES = [
+  { ep: "webgpu", file: "model-fp16.onnx", label: "GPU (WebGPU, 16-bit)", precision: "fp16", needs: "shader-f16" },
+  { ep: "webgpu", file: "model.onnx", label: "GPU (WebGPU)", precision: "fp32" },
+  { ep: "wasm", file: "model-int8.onnx", label: "CPU (WebAssembly, 8-bit)", precision: "int8" },
+  { ep: "wasm", file: "model.onnx", label: "CPU (WebAssembly)", precision: "fp32" },
+];
+const params = new URL(self.location.href).searchParams; // e.g. ?backend=wasm&model=fp32 (testing)
+
+async function loadCheck() {
+  try {
+    const r = await fetch("model-check.json", { cache: "no-cache" });
+    return r.ok ? await r.json() : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Mean |logit difference| and max |value difference| against the reference outputs.
+async function verify(sess, check) {
+  const x = new ort.Tensor("float32", Float32Array.from(check.planes), check.shape);
+  const out = await sess.run({ planes: x });
+  const l = out.logits.data, v = out.value.data;
+  let dl = 0, dv = 0;
+  for (let i = 0; i < l.length; i++) dl += Math.abs(l[i] - check.logits[i]);
+  for (let i = 0; i < v.length; i++) dv = Math.max(dv, Math.abs(v[i] - check.value[i]));
+  dl /= l.length;
+  if (!(dl <= 0.5 && dv <= 0.2)) throw new Error(`outputs differ (logits ${dl.toFixed(3)}, value ${dv.toFixed(3)})`);
+  return { dl, dv };
+}
+
+// Evaluations per second of a session on a batch like the search uses.
+async function measure(sess, batch) {
+  const x = new ort.Tensor("float32", new Float32Array(batch * numPlanes * 81), [batch, numPlanes, 9, 9]);
+  await sess.run({ planes: x });
+  const t = performance.now();
+  for (let i = 0; i < 3; i++) await sess.run({ planes: x });
+  return (3 * batch * 1000) / (performance.now() - t);
+}
+const MIN_GPU_EVALS_PER_S = 150; // below this the 8-bit CPU network is faster
+
+async function gpuInfo() {
+  try {
+    if (!(self.navigator && navigator.gpu)) return null;
+    const a = await navigator.gpu.requestAdapter();
+    if (!a) return null;
+    const fallback = a.info ? !!a.info.isFallbackAdapter : !!a.isFallbackAdapter;
+    return { fallback, features: a.features };
+  } catch (e) {
+    return null;
+  }
+}
+
 async function setup() {
   await init();
   engine = new Engine((Math.random() * 2 ** 32) >>> 0);
   engine.set_memory_limit_mb(MEMORY_LIMIT_MB);
   numPlanes = Engine.num_planes();
-  const providers = [];
-  if (self.navigator && navigator.gpu) providers.push("webgpu");
-  providers.push("wasm");
+  const check = await loadCheck();
+  const gpu = await gpuInfo();
+  const forced = params.get("backend") || params.get("model");
   let lastError = null;
-  for (const ep of providers) {
+  for (const c of CANDIDATES) {
+    if (params.get("backend") && params.get("backend") !== c.ep) continue;
+    if (c.ep === "webgpu") {
+      if (!gpu) continue;
+      if (gpu.fallback && !forced) {
+        if (!gpu.noted) log("Info", "WebGPU adapter is a software fallback: using the CPU instead");
+        gpu.noted = true;
+        continue;
+      }
+      if (c.needs && !gpu.features.has(c.needs)) {
+        log("Info", `${c.label} not used: GPU lacks ${c.needs}`);
+        continue;
+      }
+    }
+    if (params.get("model") && params.get("model") !== c.precision) continue;
     try {
-      session = await ort.InferenceSession.create("model.onnx", { executionProviders: [ep] });
-      // Warm up (and catch backends that load but cannot run the model).
-      const x = new ort.Tensor("float32", new Float32Array(numPlanes * 81), [1, numPlanes, 9, 9]);
-      await session.run({ planes: x });
-      backend = ep;
+      session = await ort.InferenceSession.create(c.file, { executionProviders: [c.ep], graphOptimizationLevel: "all" });
+      if (check) {
+        const d = await verify(session, check);
+        log("Info", `${c.label}: ${c.file} matches reference (logits ${d.dl.toFixed(4)}, value ${d.dv.toFixed(4)})`);
+        if (c.ep === "webgpu" && !forced) {
+          const rate = await measure(session, 32);
+          if (rate < MIN_GPU_EVALS_PER_S) throw new Error(`too slow (${rate.toFixed(0)} evaluations/s)`);
+          log("Info", `${c.label}: ${rate.toFixed(0)} evaluations/s`);
+        }
+      } else {
+        const x = new ort.Tensor("float32", new Float32Array(numPlanes * 81), [1, numPlanes, 9, 9]);
+        await session.run({ planes: x }); // catch backends that load but cannot run the model
+      }
+      backend = c.ep;
+      post(`ready ${c.ep} ${c.label}${ort.env.wasm.numThreads > 1 && c.ep === "wasm" ? ", " + ort.env.wasm.numThreads + " threads" : ""}`);
       break;
     } catch (e) {
       lastError = e;
+      log("Info", `${c.label} with ${c.file} not used: ${e && e.message ? e.message : e}`);
       session = null;
     }
   }
   if (!session) throw lastError || new Error("could not load the network");
   if (!opts.batch) opts.batch = backend === "webgpu" ? 32 : 8;
-  post(`ready ${backend}`);
 }
 const ready = setup().catch((e) => {
   log("Warning", "engine failed to start: " + (e && e.message ? e.message : e));
