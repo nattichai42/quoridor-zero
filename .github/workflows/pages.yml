@@ -28,11 +28,24 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
           rustup default stable
-      - name: wasm-bindgen CLI (prebuilt, must match the crate version)
-        run: |
-          curl -sSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.100/wasm-bindgen-0.2.100-x86_64-unknown-linux-musl.tar.gz | tar xz
-          echo "$PWD/wasm-bindgen-0.2.100-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
+      - name: wasm-bindgen CLI (must match the crate version)
+        run: |
+          set -u
+          V=0.2.100
+          NAME="wasm-bindgen-$V-x86_64-unknown-linux-musl"
+          mkdir -p "$HOME/wb"
+          for ORG in wasm-bindgen rustwasm; do
+            URL="https://github.com/$ORG/wasm-bindgen/releases/download/$V/$NAME.tar.gz"
+            if curl -fsSL --retry 3 "$URL" -o /tmp/wb.tgz && tar xzf /tmp/wb.tgz -C "$HOME/wb"; then
+              echo "$HOME/wb/$NAME" >> "$GITHUB_PATH"
+              echo "Using prebuilt wasm-bindgen from $URL"
+              exit 0
+            fi
+            echo "Download failed: $URL"
+          done
+          echo "Falling back to building wasm-bindgen-cli from source"
+          cargo install wasm-bindgen-cli --version "$V" --locked
       - name: Build site
         run: bash scripts/build_web.sh
       - uses: actions/upload-artifact@v4
