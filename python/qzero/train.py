@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import copy
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -112,75 +114,124 @@ class ReplayBuffer:
 # ---------------------------------------------------------------------------
 
 
-def run_selfplay(groups: list[SelfPlay], evaluator: Evaluator, target_samples: int, log_every: float = 30.0):
+class GpuMonitor:
+    """Samples GPU utilisation (via NVML, if available) in a background thread."""
+
+    def __init__(self, devices, interval: float = 2.0):
+        self.samples: list[float] = []
+        self._stop = threading.Event()
+        self._thread = None
+        idx = [d.index or 0 for d in devices if d.type == "cuda"]
+        if not idx:
+            return
+        try:
+            import pynvml  # provided by the nvidia-ml-py package
+
+            pynvml.nvmlInit()
+            handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in idx]
+        except Exception:
+            return
+
+        def loop():
+            while not self._stop.wait(interval):
+                try:
+                    u = [pynvml.nvmlDeviceGetUtilizationRates(h).gpu for h in handles]
+                    self.samples.append(sum(u) / len(u))
+                except Exception:
+                    return
+
+        self._thread = threading.Thread(target=loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> float | None:
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join()
+        return sum(self.samples) / len(self.samples) if self.samples else None
+
+
+def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, log_every: float = 30.0):
     """Play until `target_samples` new training samples exist.
 
-    With two groups the CPU work of one group (tree search in Rust, which
-    releases the GIL) overlaps with the network evaluation of the other.
+    `groups[i]` is evaluated by `evaluators[i]`. With more than one group, each
+    group runs in its own thread: tree search (Rust, releases the GIL) of one
+    group overlaps with network evaluation of the others, and groups assigned
+    to different GPUs evaluate in parallel.
+
+    Returns (data, results, evals, elapsed, timing) where timing holds the
+    fraction of worker time spent waiting on the network vs. searching.
     """
     planes_l, policy_l, z_l, q_l = [], [], [], []
-    results = []
-    counts = {"n": 0, "evals": 0}
-    start = last = time.time()
+    results: list = []
+    lock = threading.Lock()
+    stop = threading.Event()
+    errors: list[BaseException] = []
+    tot = {"n": 0, "evals": 0, "net_s": 0.0, "search_s": 0.0}
+    start = time.time()
 
-    def collect(sp: SelfPlay) -> None:
-        f, p, z, q = sp.take_samples()
-        if len(z):
-            planes_l.append(f)
-            policy_l.append(p)
-            z_l.append(z)
-            q_l.append(q)
-            counts["n"] += len(z)
-        results.extend(sp.take_results())
+    def worker(sp: SelfPlay, evaluator) -> None:
+        try:
+            while not stop.is_set():
+                t0 = time.perf_counter()
+                planes = sp.prepare()
+                t1 = time.perf_counter()
+                out = evaluator(planes)
+                t2 = time.perf_counter()
+                sp.apply(*out)
+                f, p, z, q = sp.take_samples()
+                res = sp.take_results()
+                t3 = time.perf_counter()
+                with lock:
+                    if len(z):
+                        planes_l.append(f)
+                        policy_l.append(p)
+                        z_l.append(z)
+                        q_l.append(q)
+                        tot["n"] += len(z)
+                    results.extend(res)
+                    tot["evals"] += len(planes)
+                    tot["net_s"] += t2 - t1
+                    tot["search_s"] += (t1 - t0) + (t3 - t2)
+                    if tot["n"] >= target_samples:
+                        stop.set()
+        except BaseException as e:  # surface errors from worker threads
+            errors.append(e)
+            stop.set()
 
-    def step(sp: SelfPlay, out) -> np.ndarray:
-        sp.apply(*out)
-        return sp.prepare()
+    def progress() -> None:
+        el = time.time() - start
+        print(f"  self-play: {tot['n']}/{target_samples} samples, {len(results)} games, "
+              f"{tot['evals'] / max(el, 1e-9):,.0f} evals/s", flush=True)
 
     if len(groups) == 1:
-        sp = groups[0]
-        while counts["n"] < target_samples:
-            planes = sp.prepare()
-            sp.apply(*evaluator(planes))
-            counts["evals"] += len(planes)
-            collect(sp)
-            if time.time() - last > log_every:
+        # One group (CPU / MPS default): a single worker thread, main thread reports progress.
+        last = start
+        t = threading.Thread(target=worker, args=(groups[0], evaluators[0]), daemon=True)
+        t.start()
+        while t.is_alive():
+            t.join(timeout=1.0)
+            if time.time() - last > log_every and t.is_alive():
                 last = time.time()
-                print(f"  self-play: {counts['n']}/{target_samples} samples, {len(results)} games, "
-                      f"{counts['evals'] / (last - start):,.0f} evals/s", flush=True)
+                progress()
     else:
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=1) as ex:
-            cur = 0
-            planes = groups[0].prepare()
-            fut = ex.submit(groups[1].prepare)
-            while True:
-                out = evaluator(planes)  # GPU works on group `cur` ...
-                counts["evals"] += len(planes)
-                planes = fut.result()  # ... while the other group searched
-                other = 1 - cur
-                collect(groups[other])
-                fut = ex.submit(step, groups[cur], out)
-                cur = other
-                if counts["n"] >= target_samples:
-                    break
-                if time.time() - last > log_every:
-                    last = time.time()
-                    print(f"  self-play: {counts['n']}/{target_samples} samples, {len(results)} games, "
-                          f"{counts['evals'] / (last - start):,.0f} evals/s", flush=True)
-            # Leave both groups idle and fully applied: finish the in-flight step,
-            # then evaluate and apply the batch we are holding.
-            pending = fut.result()
-            collect(groups[1 - cur])
-            groups[cur].apply(*evaluator(planes))
-            collect(groups[cur])
-            # The other group has a prepared batch waiting; evaluate it too.
-            groups[1 - cur].apply(*evaluator(pending))
-            collect(groups[1 - cur])
+        threads = [threading.Thread(target=worker, args=(sp, ev), daemon=True) for sp, ev in zip(groups, evaluators)]
+        for t in threads:
+            t.start()
+        last = start
+        while any(t.is_alive() for t in threads):
+            threads[0].join(timeout=1.0)
+            if time.time() - last > log_every and any(t.is_alive() for t in threads):
+                last = time.time()
+                progress()
+        for t in threads:
+            t.join()
+    if errors:
+        raise errors[0]
     elapsed = time.time() - start
+    busy = tot["net_s"] + tot["search_s"]
+    timing = {"net_frac": tot["net_s"] / busy if busy else 0.0, "search_frac": tot["search_s"] / busy if busy else 0.0}
     data = tuple(np.concatenate(x) for x in (planes_l, policy_l, z_l, q_l))
-    return data, results, counts["evals"], elapsed
+    return data, results, tot["evals"], elapsed, timing
 
 
 def generate_bootstrap(games: int, rng: np.random.Generator, max_plies: int = 200):
@@ -319,7 +370,7 @@ def main(argv=None) -> None:
         ("dirichlet_alpha_total", float), ("dirichlet_frac", float), ("leaves_per_game", int),
         ("value_weight", float), ("q_weight", float), ("eval_every", int), ("eval_games", int),
         ("eval_visits", int), ("eval_opponent", str), ("snapshot_every", int), ("device", str), ("seed", int),
-        ("bootstrap_games", int), ("bootstrap_epochs", float),
+        ("bootstrap_games", int), ("bootstrap_epochs", float), ("gpus", str),
     ]:
         ap.add_argument("--" + name.replace("_", "-"), dest=name, type=typ, default=None)
     ap.add_argument("--compile", action="store_true", default=None, help="torch.compile the network (CUDA)")
@@ -374,8 +425,23 @@ def main(argv=None) -> None:
     params = sum(p.numel() for p in model.parameters())
     print(f"Device {device}, network {cfg['blocks']}x{cfg['channels']} ({params / 1e6:.2f}M params)")
 
-    infer_model = torch.compile(model) if cfg.get("compile") else model
-    evaluator = Evaluator(infer_model, device)
+    # Self-play devices: every visible GPU by default (training stays on the first).
+    devices = [device]
+    if device.type == "cuda":
+        n_gpu = torch.cuda.device_count()
+        want = cfg.get("gpus", "auto")
+        n_use = n_gpu if want in (None, "auto") else max(1, min(int(want), n_gpu))
+        devices = [torch.device("cuda", i) for i in range(n_use)]
+    replicas = [model] + [copy.deepcopy(model).to(d).eval() for d in devices[1:]]
+
+    def sync_replicas() -> None:
+        state = model.state_dict()
+        for r in replicas[1:]:
+            r.load_state_dict(state)
+
+    compiled = [torch.compile(r) if cfg.get("compile") else r for r in replicas]
+    if len(devices) > 1:
+        print(f"Self-play on {len(devices)} GPUs: " + ", ".join(torch.cuda.get_device_name(d) for d in devices))
 
     buf = ReplayBuffer(cfg["window"])
     data_files = sorted((run / "data").glob("iter_*.npz"))
@@ -393,25 +459,31 @@ def main(argv=None) -> None:
     pipeline = cfg.get("pipeline")
     if pipeline is None:
         pipeline = device.type == "cuda"
-    n_groups = 2 if pipeline and cfg["games"] >= 2 else 1
-    groups = [
-        SelfPlay(
-            cfg["games"] // n_groups,
-            full_visits=cfg["full_visits"],
-            fast_visits=cfg["fast_visits"],
-            full_prob=cfg["full_prob"],
-            temp_plies=cfg["temp_plies"],
-            temperature=cfg["temperature"],
-            max_plies=cfg["max_plies"],
-            adjudicate=cfg.get("adjudicate", True),
-            leaves_per_game=cfg["leaves_per_game"],
-            cpuct=cfg["cpuct"],
-            dirichlet_alpha_total=cfg["dirichlet_alpha_total"],
-            dirichlet_frac=cfg["dirichlet_frac"],
-            seed=(cfg["seed"] * 1000 + iteration) * 2 + g,
-        )
-        for g in range(n_groups)
-    ]
+    per_device = 2 if pipeline and cfg["games"] >= 2 else 1
+    # `games` is the number of parallel games per self-play device.
+    groups, evaluators = [], []
+    for di, dev in enumerate(devices):
+        ev = Evaluator(compiled[di], dev)
+        for g in range(per_device):
+            gid = di * per_device + g
+            groups.append(
+                SelfPlay(
+                    cfg["games"] // per_device,
+                    full_visits=cfg["full_visits"],
+                    fast_visits=cfg["fast_visits"],
+                    full_prob=cfg["full_prob"],
+                    temp_plies=cfg["temp_plies"],
+                    temperature=cfg["temperature"],
+                    max_plies=cfg["max_plies"],
+                    adjudicate=cfg.get("adjudicate", True),
+                    leaves_per_game=cfg["leaves_per_game"],
+                    cpuct=cfg["cpuct"],
+                    dirichlet_alpha_total=cfg["dirichlet_alpha_total"],
+                    dirichlet_frac=cfg["dirichlet_frac"],
+                    seed=(cfg["seed"] * 1000 + iteration) * 64 + gid,
+                )
+            )
+            evaluators.append(ev)
 
     if iteration == 0 and cfg.get("bootstrap_games", 0) > 0 and not (run / "data" / "bootstrap.npz").exists():
         t0 = time.time()
@@ -423,6 +495,7 @@ def main(argv=None) -> None:
         steps = max(1, math.ceil(len(bz) * cfg["bootstrap_epochs"] / cfg["batch_size"]))
         losses = train_steps(model, opt, bbuf, steps, {**cfg, "q_weight": 0.0}, device, rng, scaler)
         save_checkpoint(run / "bootstrap.pt", model, iteration=0, config=cfg)
+        sync_replicas()
         print(
             f"Warm start done: {len(bz)} positions, {steps} steps, policy {losses['policy_loss']:.3f}, "
             f"value {losses['value_loss']:.3f}, {time.time() - t0:.0f}s",
@@ -443,7 +516,9 @@ def main(argv=None) -> None:
                 break
         iteration += 1
         t0 = time.time()
-        (planes, policy, z, q), results, evals, sp_time = run_selfplay(groups, evaluator, cfg["samples_per_iter"])
+        monitor = GpuMonitor(devices)
+        (planes, policy, z, q), results, evals, sp_time, timing = run_selfplay(groups, evaluators, cfg["samples_per_iter"])
+        gpu_util = monitor.stop()
         np.savez_compressed(run / "data" / f"iter_{iteration:04d}.npz", planes=planes.astype(np.float16),
                  policy=policy.astype(np.float16), z=z, q=q)
         buf.add(planes, policy, z, q)
@@ -451,6 +526,7 @@ def main(argv=None) -> None:
         steps = max(1, math.ceil(len(z) * cfg["sample_reuse"] / cfg["batch_size"]))
         t1 = time.time()
         losses = train_steps(model, opt, buf, steps, cfg, device, rng, scaler)
+        sync_replicas()
         train_time = time.time() - t1
 
         ckpt_extra = dict(iteration=iteration, optimizer=opt.state_dict(), config=cfg)
@@ -474,6 +550,10 @@ def main(argv=None) -> None:
             "adjudicated_rate": adjudicated / max(len(finished), 1),
             "evals_per_s": evals / max(sp_time, 1e-9),
             "selfplay_s": sp_time,
+            "selfplay_devices": len(devices),
+            "net_frac": timing["net_frac"],
+            "search_frac": timing["search_frac"],
+            "gpu_util": gpu_util,
             "train_steps": steps,
             "train_s": train_time,
             **losses,
@@ -489,6 +569,9 @@ def main(argv=None) -> None:
             f"capped {record['adjudicated_rate']:.0%}), policy {losses['policy_loss']:.3f} "
             f"(target entropy {losses['policy_entropy']:.3f}), value {losses['value_loss']:.3f}, "
             f"{record['evals_per_s']:,.0f} evals/s, {record['total_s']:.0f}s"
+            f" | time: net {timing['net_frac']:.0%} / search {timing['search_frac']:.0%}"
+            + (f", GPU busy {gpu_util:.0f}%" if gpu_util is not None else "")
+            + (f", {len(devices)} GPUs" if len(devices) > 1 else "")
         )
         if "eval" in record:
             e = record["eval"]

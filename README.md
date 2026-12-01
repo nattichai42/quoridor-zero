@@ -81,6 +81,11 @@ iter 27: 178 games (avg 69 plies, capped 0%), policy 1.846 (target entropy 1.357
 
 * **evals/s** — network evaluations per second during self-play; the main
   throughput number. On a GPU, raise `--games` until it stops increasing.
+* **time: net X% / search Y%** — where self-play time goes. Mostly *net* means the GPU is the
+  bottleneck (more or faster GPUs help); mostly *search* means the CPU is (more CPU cores help).
+  `GPU busy` is shown when NVML is available (`pip install nvidia-ml-py`).
+* **Multiple GPUs** — self-play uses every visible GPU (`--gpus N` to limit), with `--games` parallel
+  games per GPU; training itself runs on the first GPU.
 * **vs heuristic:2** — every `--eval-every` iterations the current network
   plays a fixed alpha-beta opponent; a rising Elo means it is learning. Once
   that opponent is beaten consistently, compare checkpoints against each other
