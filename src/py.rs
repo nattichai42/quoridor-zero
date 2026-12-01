@@ -11,7 +11,7 @@ use pyo3::types::{PyDict, PyList};
 use rand::SeedableRng;
 
 /// Version of the interface between this compiled module and the Python package.
-pub const CORE_API: u32 = 3;
+pub const CORE_API: u32 = 4;
 
 fn verr<E: std::fmt::Display>(e: E) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -261,23 +261,32 @@ impl PySelfPlay {
         py.allow_threads(|| inner.apply(l, v)).map_err(PyRuntimeError::new_err)
     }
 
-    /// Finished training samples: (planes (n,C,9,9), policy (n,209), z (n,), q (n,)).
-    fn take_samples<'py>(&mut self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    /// Finished training samples: (planes (n,C,9,9), policy (n,209), z (n,), q (n,),
+    /// moves_left (n,), margin (n,)).
+    #[allow(clippy::type_complexity)]
+    fn take_samples<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyAny>>> {
         let samples = self.inner.take_samples();
         let n = samples.len();
         let mut f = Vec::with_capacity(n * FEAT_LEN);
         let mut p = Vec::with_capacity(n * NUM_ACTIONS);
-        let mut z = Vec::with_capacity(n);
-        let mut q = Vec::with_capacity(n);
+        let (mut z, mut q, mut ml, mut mg) =
+            (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
         for s in samples {
             f.extend_from_slice(&s.features);
             p.extend_from_slice(&s.policy);
             z.push(s.z);
             q.push(s.q);
+            ml.push(s.moves_left);
+            mg.push(s.margin);
         }
-        let f = f.into_pyarray(py).reshape([n, NUM_PLANES, 9, 9])?.into_any();
-        let p = p.into_pyarray(py).reshape([n, NUM_ACTIONS])?.into_any();
-        Ok((f, p, PyArray1::from_vec(py, z).into_any(), PyArray1::from_vec(py, q).into_any()))
+        Ok(vec![
+            f.into_pyarray(py).reshape([n, NUM_PLANES, 9, 9])?.into_any(),
+            p.into_pyarray(py).reshape([n, NUM_ACTIONS])?.into_any(),
+            PyArray1::from_vec(py, z).into_any(),
+            PyArray1::from_vec(py, q).into_any(),
+            PyArray1::from_vec(py, ml).into_any(),
+            PyArray1::from_vec(py, mg).into_any(),
+        ])
     }
 
     /// Finished games: list of (winner or None, plies, adjudicated).

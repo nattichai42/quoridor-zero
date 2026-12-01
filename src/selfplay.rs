@@ -59,6 +59,12 @@ pub struct Sample {
     pub z: f32,
     /// Root search value for the side to move.
     pub q: f32,
+    /// Plies played from this position until the game ended.
+    pub moves_left: f32,
+    /// Final margin for the side to move: the loser's remaining distance to its
+    /// goal (minus the winner's, for adjudicated games); positive if the side to
+    /// move won, negative if it lost, 0 for a draw.
+    pub margin: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -66,6 +72,13 @@ pub struct GameResult {
     pub winner: Option<u8>,
     pub plies: u16,
     pub adjudicated: bool,
+}
+
+/// How clearly `winner` won, in steps: the loser's remaining distance to its goal
+/// minus the winner's (0 when the winner has arrived). Never negative.
+pub fn final_margin(st: &State, winner: u8) -> f32 {
+    let w = winner as usize;
+    (st.distance(1 - w) as f32 - st.distance(w) as f32).max(0.0)
 }
 
 /// Who wins a pure pawn race from here (ignoring walls still in hand):
@@ -89,6 +102,7 @@ struct Record {
     policy: Vec<f32>,
     to_move: u8,
     q: f32,
+    ply: u16,
 }
 
 pub(crate) struct Pending {
@@ -186,7 +200,13 @@ impl Slot {
             let mut features = vec![0.0f32; FEAT_LEN];
             let mut legal = Vec::new();
             self.state.encode(&mut features, &mut legal);
-            self.records.push(Record { features, policy, to_move: self.state.to_move, q: self.tree.root().q_to_move() });
+            self.records.push(Record {
+                features,
+                policy,
+                to_move: self.state.to_move,
+                q: self.tree.root().q_to_move(),
+                ply: self.state.ply,
+            });
         }
         let action = if self.state.ply < cfg.temp_plies && cfg.temperature > 0.0 && total > 0 {
             let inv_t = 1.0 / cfg.temperature;
@@ -223,13 +243,16 @@ impl Slot {
             } else {
                 winner
             };
+            let margin = winner.map_or(0.0, |w| final_margin(&self.state, w));
+            let end_ply = self.state.ply;
             for r in self.records.drain(..) {
-                let z = match winner {
-                    Some(w) if w == r.to_move => 1.0,
-                    Some(_) => -1.0,
-                    None => 0.0,
+                let (z, m) = match winner {
+                    Some(w) if w == r.to_move => (1.0, margin),
+                    Some(_) => (-1.0, -margin),
+                    None => (0.0, 0.0),
                 };
-                self.samples.push(Sample { features: r.features, policy: r.policy, z, q: r.q });
+                let moves_left = end_ply.saturating_sub(r.ply) as f32;
+                self.samples.push(Sample { features: r.features, policy: r.policy, z, q: r.q, moves_left, margin: m });
             }
             self.results.push(GameResult { winner, plies: self.state.ply, adjudicated });
             self.state = State::new();
@@ -579,11 +602,41 @@ mod tests {
                 let total: f32 = s.policy.iter().sum();
                 assert!((total - 1.0).abs() < 1e-4);
                 assert!(s.z == 1.0 || s.z == -1.0 || s.z == 0.0);
+                // Margin has the sign of the result; game length is within the ply cap.
+                assert!(s.margin * s.z >= 0.0 && (s.z != 0.0 || s.margin == 0.0));
+                assert!(s.moves_left >= 1.0 && s.moves_left <= 60.0);
             }
             if finished >= 8 {
                 break;
             }
         }
         assert!(finished >= 8, "only {finished} games finished");
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn margin_is_losers_remaining_distance() {
+        // P1 walks straight up the e-file while P2 shuffles: P1 arrives with P2 far from home.
+        let mut st = State::new();
+        let mut toggle = false;
+        while st.winner().is_none() {
+            let a = if st.to_move == 0 {
+                let to = st.pawn[0] + 9;
+                game::parse_action(&game::square_name(to), false).unwrap()
+            } else {
+                toggle = !toggle;
+                let to = if toggle { st.pawn[1] - 1 } else { st.pawn[1] + 1 };
+                game::parse_action(&game::square_name(to), false).unwrap()
+            };
+            st.apply(a);
+        }
+        assert_eq!(st.winner(), Some(0));
+        // P2 never left rank 9 (distance 8); P1 is home (distance 0).
+        assert_eq!(final_margin(&st, 0), 8.0);
+        assert_eq!(final_margin(&st, 1), 0.0);
     }
 }

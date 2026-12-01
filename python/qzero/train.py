@@ -31,12 +31,15 @@ import torch.nn.functional as F
 from ._core import NUM_ACTIONS, NUM_PLANES, SelfPlay
 from .control import StopControl
 from .net import (
+    AUX_PREFIX,
+    AUX_SCALE,
     INFER_MODES,
     Evaluator,
     NetConfig,
     QNet,
     benchmark_inference_modes,
     inference_copy,
+    load_weights,
     mirror_batch,
     pick_device,
     save_checkpoint,
@@ -81,6 +84,7 @@ DEFAULTS = dict(
     device="auto",
     seed=0,
     compile=False,
+    aux_weight=0.15,  # game length + margin predictions (0 = off)
     bootstrap_games=1000,
     bootstrap_epochs=2.0,
     adjudicate=True,
@@ -93,30 +97,53 @@ DEFAULTS = dict(
 
 
 class ReplayBuffer:
-    """Sliding window over the most recent self-play samples (planes kept as float16)."""
+    """Sliding window over the most recent self-play samples (planes kept as float16).
+
+    Each sample: planes, policy, z (result), q (search value), moves_left and
+    margin (NaN for data recorded before those targets existed)."""
+
+    FIELDS = 6
 
     def __init__(self, capacity: int):
         self.capacity = capacity
-        self.chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        self.chunks: list[tuple[np.ndarray, ...]] = []
         self.size = 0
         self._cat = None
 
-    def add(self, planes, policy, z, q) -> None:
-        self.chunks.append((planes.astype(np.float16), policy.astype(np.float16), z.astype(np.float32), q.astype(np.float32)))
-        self.size += len(z)
+    def add(self, planes, policy, z, q, moves_left=None, margin=None) -> None:
+        n = len(z)
+        nan = np.full(n, np.nan, np.float32)
+        self.chunks.append((
+            planes.astype(np.float16), policy.astype(np.float16), z.astype(np.float32), q.astype(np.float32),
+            nan if moves_left is None else moves_left.astype(np.float32),
+            nan.copy() if margin is None else margin.astype(np.float32),
+        ))
+        self.size += n
         while self.chunks and self.size - len(self.chunks[0][2]) >= self.capacity:
             self.size -= len(self.chunks.pop(0)[2])
         self._cat = None
 
     def _concat(self):
         if self._cat is None:
-            self._cat = tuple(np.concatenate([c[i] for c in self.chunks]) for i in range(4))
+            self._cat = tuple(np.concatenate([c[i] for c in self.chunks]) for i in range(self.FIELDS))
         return self._cat
 
     def sample(self, n: int, rng: np.random.Generator):
-        planes, policy, z, q = self._concat()
-        idx = rng.integers(0, len(z), size=n)
-        return planes[idx], policy[idx], z[idx], q[idx]
+        cat = self._concat()
+        idx = rng.integers(0, len(cat[2]), size=n)
+        return tuple(a[idx] for a in cat)
+
+
+def load_samples(path) -> tuple:
+    """A saved data file as buffer fields (older files lack moves_left/margin: None)."""
+    d = np.load(path)
+    aux = tuple(d[k] if k in d.files else None for k in ("moves_left", "margin"))
+    return (d["planes"], d["policy"], d["z"], d["q"], *aux)
+
+
+def save_samples(path, planes, policy, z, q, moves_left, margin) -> None:
+    np.savez_compressed(path, planes=planes.astype(np.float16), policy=policy.astype(np.float16), z=z, q=q,
+                        moves_left=moves_left.astype(np.float32), margin=margin.astype(np.float32))
 
 
 # ---------------------------------------------------------------------------
@@ -175,7 +202,7 @@ def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, 
     Returns (data, results, evals, elapsed, timing) where timing holds the
     fraction of worker time spent waiting on the network vs. searching.
     """
-    planes_l, policy_l, z_l, q_l = [], [], [], []
+    parts: list[list[np.ndarray]] = [[] for _ in range(ReplayBuffer.FIELDS)]
     results: list = []
     lock = threading.Lock()
     stop = threading.Event()
@@ -192,16 +219,14 @@ def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, 
                 out = evaluator(planes)
                 t2 = time.perf_counter()
                 sp.apply(*out)
-                f, p, z, q = sp.take_samples()
+                fields = sp.take_samples()  # planes, policy, z, q, moves_left, margin
                 res = sp.take_results()
                 t3 = time.perf_counter()
                 with lock:
-                    if len(z):
-                        planes_l.append(f)
-                        policy_l.append(p)
-                        z_l.append(z)
-                        q_l.append(q)
-                        tot["n"] += len(z)
+                    if len(fields[2]):
+                        for lst, a in zip(parts, fields):
+                            lst.append(a)
+                        tot["n"] += len(fields[2])
                     results.extend(res)
                     tot["evals"] += len(planes)
                     tot["net_s"] += t2 - t1
@@ -252,11 +277,11 @@ def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, 
     elapsed = time.time() - start
     busy = tot["net_s"] + tot["search_s"]
     timing = {"net_frac": tot["net_s"] / busy if busy else 0.0, "search_frac": tot["search_s"] / busy if busy else 0.0}
-    if z_l:
-        data = tuple(np.concatenate(x) for x in (planes_l, policy_l, z_l, q_l))
+    if parts[2]:
+        data = tuple(np.concatenate(x) for x in parts)
     else:
         data = (np.zeros((0, NUM_PLANES, 9, 9), np.float32), np.zeros((0, NUM_ACTIONS), np.float32),
-                np.zeros(0, np.float32), np.zeros(0, np.float32))
+                *(np.zeros(0, np.float32) for _ in range(4)))
     return data, results, tot["evals"], elapsed, timing
 
 
@@ -270,7 +295,7 @@ def generate_bootstrap(games: int, rng: np.random.Generator, max_plies: int = 20
     """
     from ._core import NUM_ACTIONS, State, flip_action
 
-    planes_l, policy_l, z_l = [], [], []
+    planes_l, policy_l, z_l, ml_l, mg_l = [], [], [], [], []
     for _ in range(games):
         st = State()
         recs = []
@@ -278,17 +303,21 @@ def generate_bootstrap(games: int, rng: np.random.Generator, max_plies: int = 20
             a = st.heuristic_move(depth=1, noise=0.6 if st.ply < 6 else 0.3, seed=int(rng.integers(1 << 62)))
             pol = np.zeros(NUM_ACTIONS, np.float32)
             pol[flip_action(a) if st.to_move == 1 else a] = 1.0
-            recs.append((st.encode(), pol, st.to_move))
+            recs.append((st.encode(), pol, st.to_move, st.ply))
             st.play(a)
         winner = st.winner
         if winner is None:
             winner = st.to_move if st.heuristic_eval() > 0 else 1 - st.to_move
-        for planes, pol, mover in recs:
+        margin = max(0.0, float(st.distance(1 - winner) - st.distance(winner)))
+        for planes, pol, mover, ply in recs:
             planes_l.append(planes)
             policy_l.append(pol)
             z_l.append(1.0 if mover == winner else -1.0)
+            ml_l.append(float(st.ply - ply))
+            mg_l.append(margin if mover == winner else -margin)
     z = np.array(z_l, np.float32)
-    return np.stack(planes_l), np.stack(policy_l), z, z.copy()
+    return (np.stack(planes_l), np.stack(policy_l), z, z.copy(),
+            np.array(ml_l, np.float32), np.array(mg_l, np.float32))
 
 
 # ---------------------------------------------------------------------------
@@ -299,10 +328,16 @@ def generate_bootstrap(games: int, rng: np.random.Generator, max_plies: int = 20
 def train_steps(model, opt, buf: ReplayBuffer, steps: int, cfg: dict, device, rng, scaler=None) -> dict:
     model.train()
     totals = {"policy_loss": 0.0, "value_loss": 0.0, "policy_entropy": 0.0}
+    aux_err = np.zeros(2)  # summed absolute errors (plies, steps) and count of samples with targets
+    aux_n = 0
+    aux_w = cfg.get("aux_weight", 0.0)
+    scale = torch.tensor(AUX_SCALE, device=device)
     bs = cfg["batch_size"]
     for _ in range(steps):
-        planes, policy, z, q = buf.sample(bs, rng)
+        planes, policy, z, q, moves_left, margin = buf.sample(bs, rng)
         x = torch.from_numpy(planes).to(device).float()
+        at = torch.from_numpy(np.stack([moves_left, margin], axis=1)).to(device) / scale
+        has = ~torch.isnan(at[:, 0])
         pt = torch.from_numpy(policy).to(device).float()
         vt = torch.from_numpy((1 - cfg["q_weight"]) * z + cfg["q_weight"] * q).to(device)
         # Mirror half of the batch left-right (Quoridor is symmetric under it).
@@ -312,11 +347,17 @@ def train_steps(model, opt, buf: ReplayBuffer, steps: int, cfg: dict, device, rn
         pt = torch.cat([pm, pt[half:]])
         pt = pt / pt.sum(dim=1, keepdim=True).clamp_min(1e-6)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=scaler is not None):
-            logits, v = model(x)
+            logits, v, aux = model(x, aux=True)
             logp = F.log_softmax(logits.float(), dim=1)
             policy_loss = -(pt * logp).sum(dim=1).mean()
             value_loss = F.mse_loss(v.float(), vt)
             loss = policy_loss + cfg["value_weight"] * value_loss
+            if aux_w > 0 and bool(has.any()):
+                # Game length and margin (both unchanged by the left-right mirror).
+                ap, atg = aux.float()[has], at[has]
+                loss = loss + aux_w * F.smooth_l1_loss(ap, atg, reduction="none").sum(dim=1).mean()
+                aux_err += ((ap - atg).abs() * scale).sum(dim=0).detach().cpu().numpy()
+                aux_n += int(has.sum())
         opt.zero_grad(set_to_none=True)
         if scaler is not None:
             scaler.scale(loss).backward()
@@ -329,7 +370,10 @@ def train_steps(model, opt, buf: ReplayBuffer, steps: int, cfg: dict, device, rn
         totals["value_loss"] += value_loss.item()
         totals["policy_entropy"] += -(pt * torch.log(pt.clamp_min(1e-8))).sum(dim=1).mean().item()
     model.eval()
-    return {k: v / max(steps, 1) for k, v in totals.items()}
+    out = {k: v / max(steps, 1) for k, v in totals.items()}
+    if aux_n:
+        out["moves_left_err"], out["margin_err"] = (aux_err / aux_n).tolist()
+    return out
 
 
 def evaluate_vs(model, device, opponent: str, games: int, visits: int, seed: int) -> dict:
@@ -395,7 +439,7 @@ def main(argv=None) -> None:
         ("window", int), ("lr", float), ("weight_decay", float), ("sample_reuse", float),
         ("temp_plies", int), ("temperature", float), ("max_plies", int), ("cpuct", float),
         ("dirichlet_alpha_total", float), ("dirichlet_frac", float), ("leaves_per_game", int),
-        ("value_weight", float), ("q_weight", float), ("eval_every", int), ("eval_games", int),
+        ("value_weight", float), ("q_weight", float), ("aux_weight", float), ("eval_every", int), ("eval_games", int),
         ("eval_visits", int), ("eval_opponent", str), ("snapshot_every", int), ("device", str), ("seed", int),
         ("bootstrap_games", int), ("bootstrap_epochs", float), ("gpus", str),
         ("infer_mode", str),
@@ -433,6 +477,9 @@ def main(argv=None) -> None:
         # Resuming: keep the saved settings, apply only flags given explicitly.
         # The architecture is fixed for the lifetime of a run.
         cfg = json.loads(cfg_path.read_text())
+        # Settings added since the run started take their default values.
+        for k, v in DEFAULTS.items():
+            cfg.setdefault(k, v)
         for k, v in vars(args).items():
             if k not in SESSION_ONLY + ("blocks", "channels") and v is not None:
                 cfg[k] = v
@@ -449,17 +496,28 @@ def main(argv=None) -> None:
         torch.backends.cudnn.allow_tf32 = True
 
     model = QNet(NetConfig(blocks=cfg["blocks"], channels=cfg["channels"])).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    # Two parameter groups: the main network and the extra-prediction layers, so
+    # optimizer states saved before those layers existed still load.
+    main_params = [p for n, p in model.named_parameters() if not n.startswith(AUX_PREFIX)]
+    aux_params = [p for n, p in model.named_parameters() if n.startswith(AUX_PREFIX)]
+    opt = torch.optim.AdamW(main_params, lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     scaler = torch.amp.GradScaler("cuda") if device.type == "cuda" else None
     iteration = 0
     latest = run / "latest.pt"
-    if latest.exists():
-        ckpt = torch.load(latest, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model"])
-        if "optimizer" in ckpt:
-            opt.load_state_dict(ckpt["optimizer"])
+    ckpt = torch.load(latest, map_location=device, weights_only=False) if latest.exists() else None
+    opt_state = ckpt.get("optimizer") if ckpt else None
+    if opt_state is None or len(opt_state["param_groups"]) == 2:
+        opt.add_param_group({"params": aux_params})
+    if ckpt is not None:
+        missing = load_weights(model, ckpt["model"])
+        if opt_state is not None:
+            opt.load_state_dict(opt_state)
+        if len(opt.param_groups) == 1:
+            opt.add_param_group({"params": aux_params})
         iteration = ckpt.get("iteration", 0)
         print(f"Resumed {run} at iteration {iteration}")
+        if missing:
+            print("Added game-length and margin predictions to this network (new layers start untrained).")
     for g in opt.param_groups:
         g["lr"] = cfg["lr"]
     model.eval()
@@ -514,10 +572,13 @@ def main(argv=None) -> None:
     for f in reversed(data_files):
         if loaded >= cfg["window"]:
             break
-        d = np.load(f)
-        buf.chunks.insert(0, (d["planes"], d["policy"], d["z"], d["q"]))
-        buf.size += len(d["z"])
-        loaded += len(d["z"])
+        fields = load_samples(f)
+        n = len(fields[2])
+        tmp = ReplayBuffer(n + 1)
+        tmp.add(*fields)
+        buf.chunks.insert(0, tmp.chunks[0])
+        buf.size += n
+        loaded += n
     if loaded:
         print(f"Loaded {loaded} samples from {len(data_files)} data files")
 
@@ -550,10 +611,11 @@ def main(argv=None) -> None:
     if iteration == 0 and cfg.get("bootstrap_games", 0) > 0 and not (run / "data" / "bootstrap.npz").exists():
         t0 = time.time()
         print(f"Warm start: {cfg['bootstrap_games']} baseline games...", flush=True)
-        bplanes, bpolicy, bz, bq = generate_bootstrap(cfg["bootstrap_games"], rng, cfg["max_plies"])
-        np.savez_compressed(run / "data" / "bootstrap.npz", planes=bplanes.astype(np.float16), policy=bpolicy.astype(np.float16), z=bz, q=bq)
+        boot = generate_bootstrap(cfg["bootstrap_games"], rng, cfg["max_plies"])
+        save_samples(run / "data" / "bootstrap.npz", *boot)
+        bz = boot[2]
         bbuf = ReplayBuffer(len(bz))
-        bbuf.add(bplanes, bpolicy, bz, bq)
+        bbuf.add(*boot)
         steps = max(1, math.ceil(len(bz) * cfg["bootstrap_epochs"] / cfg["batch_size"]))
         losses = train_steps(model, opt, bbuf, steps, {**cfg, "q_weight": 0.0}, device, rng, scaler)
         save_checkpoint(run / "bootstrap.pt", model, iteration=0, config=cfg)
@@ -596,18 +658,18 @@ def main(argv=None) -> None:
         iteration += 1
         t0 = time.time()
         monitor = GpuMonitor(devices)
-        (planes, policy, z, q), results, evals, sp_time, timing = run_selfplay(
+        fields, results, evals, sp_time, timing = run_selfplay(
             groups, evaluators, cfg["samples_per_iter"], should_stop=stop.check, deadline=deadline
         )
+        z = fields[2]
         gpu_util = monitor.stop()
         cut_short = len(z) < cfg["samples_per_iter"]
         if len(z) == 0:
             iteration -= 1
             print("Stopped before any new samples were produced. Checkpoint is saved; rerun to resume.", flush=True)
             break
-        np.savez_compressed(run / "data" / f"iter_{iteration:04d}.npz", planes=planes.astype(np.float16),
-                 policy=policy.astype(np.float16), z=z, q=q)
-        buf.add(planes, policy, z, q)
+        save_samples(run / "data" / f"iter_{iteration:04d}.npz", *fields)
+        buf.add(*fields)
 
         steps = max(1, math.ceil(len(z) * cfg["sample_reuse"] / cfg["batch_size"]))
         t1 = time.time()
@@ -663,7 +725,9 @@ def main(argv=None) -> None:
             f"iter {iteration}: {record['games']} games (avg {record['avg_plies']:.0f} plies, "
             f"capped {record['adjudicated_rate']:.0%}), policy {losses['policy_loss']:.3f} "
             f"(target entropy {losses['policy_entropy']:.3f}), value {losses['value_loss']:.3f}, "
-            f"{record['evals_per_s']:,.0f} evals/s, {record['total_s']:.0f}s"
+            + (f"length ±{losses['moves_left_err']:.1f} plies, margin ±{losses['margin_err']:.2f}, "
+               if "moves_left_err" in losses else "")
+            + f"{record['evals_per_s']:,.0f} evals/s, {record['total_s']:.0f}s"
             f" | time: net {timing['net_frac']:.0%} / search {timing['search_frac']:.0%}"
             + (f", GPU busy {gpu_util:.0f}%" if gpu_util is not None else "")
             + (f", {len(devices)} GPUs" if len(devices) > 1 else "")

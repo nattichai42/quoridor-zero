@@ -230,6 +230,13 @@ use a ~16× larger network (3.1M parameters; `large` is 10.4M) and ~4× more vis
 * **Value target blending**: the value target is `0.75 × game result + 0.25 ×
   root search value` (`--q-weight`), which reduces noise early on.
 * **Mirror augmentation**: half of each batch is mirrored left-right.
+* **Game length and margin predictions** (KataGo-style auxiliary targets, `--aux-weight 0.15`):
+  the network also learns how many plies the game lasts from each position and the final margin
+  (how far the loser still was from its goal; positive when the side to move goes on to win).
+  The search doesn't use these outputs; learning them teaches the shared layers about the race
+  and wall timing. The training log shows their errors, e.g. `length ±9.0 plies, margin ±3.78`.
+  Runs and networks from before this change resume as they are (the new layers start untrained,
+  and older data simply has no such targets). Use `--aux-weight 0` to turn it off.
 * **Helpful input features**: besides pawns, walls and wall counts, the network
   sees each player's shortest-path distance map and the masks of legal pawn
   moves and wall placements (12 planes of 9×9).

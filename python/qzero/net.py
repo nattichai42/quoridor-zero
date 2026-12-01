@@ -78,8 +78,15 @@ class QNet(nn.Module):
         self.v_bn = nn.BatchNorm2d(hc)
         self.v_fc1 = nn.Linear(2 * hc, cfg.value_hidden)
         self.v_fc2 = nn.Linear(cfg.value_hidden, 1)
+        # Extra predictions, trained but not used by the search (as in KataGo): how
+        # many plies the game lasts from here and the final margin (see AUX_SCALE).
+        # Learning them helps the shared layers understand the race and walls.
+        self.aux_fc1 = nn.Linear(2 * hc, cfg.value_hidden)
+        self.aux_fc2 = nn.Linear(cfg.value_hidden, 2)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, aux: bool = False):
+        """(logits (B, 209), value (B,)); with aux=True also (B, 2): moves left and
+        margin, both divided by AUX_SCALE."""
         x = self.blocks(self.stem(x))
         p = F.relu(self.p_bn(self.p_conv(x)))
         p = F.relu(self.p_gpool(p, p))
@@ -89,9 +96,26 @@ class QNet(nn.Module):
             [p[:, 0].reshape(b, 81), p[:, 1, :8, :8].reshape(b, 64), p[:, 2, :8, :8].reshape(b, 64)], dim=1
         )
         v = F.relu(self.v_bn(self.v_conv(x)))
-        v = torch.cat([v.mean(dim=(2, 3)), v.amax(dim=(2, 3))], dim=1)
-        v = torch.tanh(self.v_fc2(F.relu(self.v_fc1(v)))).squeeze(1)
+        pooled = torch.cat([v.mean(dim=(2, 3)), v.amax(dim=(2, 3))], dim=1)
+        v = torch.tanh(self.v_fc2(F.relu(self.v_fc1(pooled)))).squeeze(1)
+        if aux:
+            return logits, v, self.aux_fc2(F.relu(self.aux_fc1(pooled)))
         return logits, v
+
+
+# Network units of the extra predictions: (plies left, margin in steps).
+AUX_SCALE = (50.0, 10.0)
+AUX_PREFIX = "aux_"
+
+
+def load_weights(model: QNet, state: dict) -> list[str]:
+    """Load a state dict; networks saved before the extra predictions existed are
+    accepted (those layers keep their fresh initialisation). Returns the missing keys."""
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    bad = [k for k in missing if not k.startswith(AUX_PREFIX)] + list(unexpected)
+    if bad:
+        raise RuntimeError(f"checkpoint does not match the network: {bad[:5]}")
+    return list(missing)
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +163,7 @@ def save_checkpoint(path, model: QNet, **extra) -> None:
 def load_model(path, device: str | torch.device = "cpu") -> tuple[QNet, dict]:
     ckpt = torch.load(path, map_location=device, weights_only=False)
     model = QNet(NetConfig(**ckpt["net_config"])).to(device)
-    model.load_state_dict(ckpt["model"])
+    load_weights(model, ckpt["model"])
     model.eval()
     return model, ckpt
 

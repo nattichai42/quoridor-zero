@@ -290,3 +290,41 @@ def test_publisher_gates_publishes_and_prunes(tmp_path):
                       log=lambda m: None)
     r = fresh.maybe_publish(model, "cpu", 25, {})
     assert r["published"] is None and r["vs"].startswith("net-main-iter0020-")
+
+
+def test_aux_predictions_train_and_old_networks_load(tmp_path):
+    import numpy as np
+    import torch
+
+    from qzero.net import AUX_PREFIX, NetConfig, QNet, load_model, save_checkpoint
+    from qzero.train import ReplayBuffer, train_steps
+
+    torch.manual_seed(0)
+    model = QNet(NetConfig(blocks=1, channels=8))
+    x = torch.zeros(3, model.cfg.in_planes, 9, 9)
+    assert len(model.eval()(x)) == 2  # search, ONNX and the website see only policy and value
+    assert model(x, aux=True)[2].shape == (3, 2)
+
+    # Old data (no targets) mixed with new data: trains, and reports errors from the new part only.
+    rng = np.random.default_rng(0)
+    n = 64
+    planes = np.zeros((n, model.cfg.in_planes, 9, 9), np.float32)
+    policy = np.full((n, 209), 1 / 209, np.float32)
+    z = np.ones(n, np.float32)
+    buf = ReplayBuffer(10_000)
+    buf.add(planes, policy, z, z)
+    buf.add(planes, policy, z, z, np.full(n, 30.0, np.float32), np.full(n, 4.0, np.float32))
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+    cfg = {"batch_size": 32, "q_weight": 0.0, "value_weight": 1.0, "aux_weight": 1.0}
+    first = train_steps(model, opt, buf, 5, cfg, torch.device("cpu"), rng)
+    last = train_steps(model, opt, buf, 150, cfg, torch.device("cpu"), rng)
+    assert last["moves_left_err"] < first["moves_left_err"] and last["moves_left_err"] < 6.0
+    assert last["margin_err"] < 1.5
+
+    # A checkpoint saved before the extra predictions existed still loads.
+    old = {k: v for k, v in model.state_dict().items() if not k.startswith(AUX_PREFIX)}
+    torch.save({"net_config": model.cfg.to_dict(), "model": old}, tmp_path / "old.pt")
+    loaded, _ = load_model(tmp_path / "old.pt")
+    assert torch.allclose(loaded(x)[1], model.eval()(x)[1])
+    save_checkpoint(tmp_path / "new.pt", model)
+    assert len(load_model(tmp_path / "new.pt")[0](x)) == 2
