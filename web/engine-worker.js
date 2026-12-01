@@ -13,8 +13,11 @@ import init, { Engine } from "./pkg/qzero_wasm.js";
 ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
 ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
 
-const PONDER_LIMIT = 100000; // visits; keeps memory use reasonable in a browser tab
-const opts = { visits: 400, multipv: 5, glendenning: false, batch: 0 };
+// "go ponder" stops at opts.ponderLimit visits. The tree needs about 1.4 KB per visit,
+// so 500k visits is ~700 MB; MEMORY_LIMIT_MB stops the search before the tab runs out.
+const MAX_PONDER_LIMIT = 500000;
+const MEMORY_LIMIT_MB = 1536;
+const opts = { visits: 400, multipv: 5, glendenning: false, batch: 0, ponderLimit: 100000 };
 let engine = null;
 let session = null;
 let backend = "";
@@ -35,6 +38,7 @@ const log = (level, msg) => post(`log ${level}: ${msg}`);
 async function setup() {
   await init();
   engine = new Engine((Math.random() * 2 ** 32) >>> 0);
+  engine.set_memory_limit_mb(MEMORY_LIMIT_MB);
   numPlanes = Engine.num_planes();
   const providers = [];
   if (self.navigator && navigator.gpu) providers.push("webgpu");
@@ -89,7 +93,7 @@ function report(t0) {
 }
 
 async function search(target, reportBest, ctx) {
-  engine.start_search();
+  engine.start_search(); // keeps the explored part of the previous tree
   const t0 = performance.now();
   let lastInfo = t0;
   let lastYield = t0;
@@ -97,6 +101,10 @@ async function search(target, reportBest, ctx) {
   while (!ctx.stopped && engine.visits() < target) {
     const remaining = target - engine.visits();
     const bs = Math.max(1, Math.min(opts.batch, Math.floor(Math.sqrt(target) * 2), remaining));
+    if (engine.is_full()) {
+      log("Info", `search stopped at ${engine.visits()} visits: memory limit (${Math.round(engine.memory_mb())} MB)`);
+      break;
+    }
     const planes = engine.prepare(bs);
     const n = planes.length / (numPlanes * 81);
     if (n === 0) {
@@ -143,6 +151,8 @@ async function handle(line) {
         else if (name === "multipv") opts.multipv = Math.max(1, parseInt(value, 10) || 1);
         else if (name === "parallelism" || name === "batch") opts.batch = Math.max(1, Math.min(256, parseInt(value, 10) || 1));
         else if (name === "notation") opts.glendenning = value.toLowerCase().startsWith("glend");
+        else if (name === "ponderlimit" || name === "analysislimit")
+          opts.ponderLimit = Math.max(1000, Math.min(MAX_PONDER_LIMIT, parseInt(value, 10) || 100000));
         break;
       }
       case "setposition":
@@ -167,7 +177,7 @@ async function handle(line) {
         const ponder = rest.includes("ponder") || rest.includes("infinite");
         let target = opts.visits;
         if (rest.includes("visits")) target = parseInt(rest[rest.indexOf("visits") + 1], 10) || target;
-        startSearch(ponder ? PONDER_LIMIT : target, !ponder);
+        startSearch(ponder ? opts.ponderLimit : target, !ponder);
         break;
       }
       case "stop":

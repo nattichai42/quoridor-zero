@@ -301,8 +301,22 @@ impl PySearcher {
         PySearcher { inner: Searcher::new(search_config(cpuct, fpu_reduction, fpu_reduction_root, policy_temp), seed) }
     }
 
-    fn set_position(&mut self, state: &PyState) {
-        self.inner.set_position(state.inner);
+    /// Search from `state`, keeping the explored part of the tree when `state` is the
+    /// current root or up to two moves below it. Returns the visits carried over.
+    #[pyo3(signature = (state, reuse = true))]
+    fn set_position(&mut self, state: &PyState, reuse: bool) -> u32 {
+        self.inner.set_position_reuse(state.inner, reuse)
+    }
+
+    /// Stop growing the tree beyond this many bytes (0 = no limit).
+    fn set_memory_limit(&mut self, bytes: usize) {
+        self.inner.set_memory_limit(bytes);
+    }
+
+    /// True when the tree cannot grow any more (memory limit reached).
+    #[getter]
+    fn full(&self) -> bool {
+        self.inner.is_full()
     }
 
     fn position(&self) -> PyState {

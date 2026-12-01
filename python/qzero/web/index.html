@@ -70,6 +70,8 @@
     </div>
     <div class="row">
       <label class="muted">Visits/move <input type="number" id="visits" value="800" min="1" step="100"></label>
+      <label class="muted" title="Analyze stops at this many visits (the search tree needs about 1.4 KB per visit)">Analysis limit
+        <select id="plimit"></select></label>
       <button id="new">New</button><button id="back">◀</button><button id="fwd">▶</button><button id="flip">Flip</button>
     </div>
     <div class="stats"><span>P1 win <b id="win">–</b></span><span>Visits <b id="nvis">0</b></span><span>Depth <b id="depth">0</b></span></div>
@@ -163,16 +165,31 @@ function send(line) {
   if (worker) worker.postMessage(line);
   else if (ws && ws.readyState === 1) ws.send(line);
 }
+const LIMITS = { browser: [100000, 250000, 500000], server: [100000, 250000, 500000, 1000000, 2000000, 5000000] };
+function setLimits(mode, def) {
+  const sel = $("plimit");
+  sel.innerHTML = "";
+  for (const v of LIMITS[mode]) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = (v >= 1e6 ? v / 1e6 + "M" : v / 1e3 + "k") + ` (~${Math.round(v * 1.4 / 1000)} MB)`;
+    if (v === def) o.selected = true;
+    sel.appendChild(o);
+  }
+}
+function sendLimit() { send("setoption name ponderlimit value " + $("plimit").value); }
 function setStatus(on, text) { $("dot").classList.toggle("on", on); $("conn").textContent = text; }
 function connectWs() {
+  if (!$("plimit").options.length) setLimits("server", 1000000);
   const url = (location.protocol === "https:" ? "wss://" : "ws://") + (location.host || "127.0.0.1:8765") + "/";
   ws = new WebSocket(url);
-  ws.onopen = () => { setStatus(true, "engine connected"); send("setoption name notation value official"); sync(); };
+  ws.onopen = () => { setStatus(true, "engine connected"); send("setoption name notation value official"); sendLimit(); sync(); };
   ws.onclose = () => { setStatus(false, "disconnected — retrying"); setTimeout(connectWs, 1500); };
   ws.onmessage = (e) => String(e.data).split("\n").forEach(onLine);
 }
 function startWorker() {
   setStatus(false, "loading engine…");
+  setLimits("browser", 100000);
   let visitsTouched = false;
   $("visits").addEventListener("input", () => { visitsTouched = true; });
   worker = new Worker("engine-worker.js", { type: "module" });
@@ -186,6 +203,7 @@ function startWorker() {
       // A browser CPU is much slower than a GPU: pick a default that keeps moves snappy.
       if (!visitsTouched) $("visits").value = b === "webgpu" ? 800 : 200;
       send("setoption name notation value official");
+      sendLimit();
       sync();
       return;
     }
@@ -264,6 +282,7 @@ $("enginemove").onclick = () => {
   send("go");
 };
 $("enginePlays").onchange = () => sync();
+$("plimit").onchange = () => { sendLimit(); if (analyzing) sync(); };
 $("new").onclick = () => { start = initialState(); moves = []; cursor = 0; sync(); };
 $("back").onclick = () => { if (cursor > 0) { cursor--; sync(); } };
 $("fwd").onclick = () => { if (cursor < moves.length) { cursor++; sync(); } };
@@ -385,7 +404,8 @@ function showInfo() {
   const has = lastInfo.visits > 0;
   $("barp1").style.height = (has ? p1 * 100 : 50) + "%";
   $("win").textContent = has ? (p1 * 100).toFixed(1) + "%" : "–";
-  $("nvis").textContent = lastInfo.visits.toLocaleString();
+  const lim = parseInt($("plimit").value, 10) || Infinity;
+  $("nvis").textContent = lastInfo.visits.toLocaleString() + (analyzing && lastInfo.visits >= lim ? " (limit)" : "");
   $("depth").textContent = lastInfo.depth;
   const tb = $("pvs");
   tb.innerHTML = "";

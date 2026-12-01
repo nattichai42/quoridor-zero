@@ -7,6 +7,11 @@
 //! so a parent simply prefers children with high `w / n`.
 
 use crate::game::*;
+
+/// Same position (pawns, walls, walls in hand, side to move), ignoring the move counter.
+pub fn same_position(a: &State, b: &State) -> bool {
+    a.pawn == b.pawn && a.hwalls == b.hwalls && a.vwalls == b.vwalls && a.walls_left == b.walls_left && a.to_move == b.to_move
+}
 use rand::Rng;
 use rand_distr::{Distribution, Gamma};
 
@@ -115,11 +120,14 @@ pub struct ChildInfo {
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    /// Set when memory for growing the tree could not be obtained; the search
+    /// should stop instead of crashing (matters in a browser tab).
+    pub full: bool,
 }
 
 impl Tree {
     pub fn new(root: State) -> Self {
-        let mut t = Tree { nodes: Vec::with_capacity(1024), edges: Vec::with_capacity(1024 * 64) };
+        let mut t = Tree { nodes: Vec::with_capacity(1024), edges: Vec::with_capacity(1024 * 64), full: false };
         t.nodes.push(Node::new(root));
         t
     }
@@ -127,7 +135,91 @@ impl Tree {
     pub fn reset(&mut self, root: State) {
         self.nodes.clear();
         self.edges.clear();
+        self.full = false;
         self.nodes.push(Node::new(root));
+    }
+
+    /// Make the child reached by `action` the new root, keeping its subtree and
+    /// statistics and dropping everything else. Returns false (tree unchanged)
+    /// if the root has no searched child for that action.
+    pub fn reroot(&mut self, action: Action) -> bool {
+        let root = &self.nodes[0];
+        if root.status != Status::Expanded {
+            return false;
+        }
+        let start = root.edges_start as usize;
+        let child = match self.edges[start..start + root.edges_len as usize].iter().find(|e| e.action == action) {
+            Some(e) if e.child != NO_CHILD => e.child,
+            _ => return false,
+        };
+        // Copy the subtree breadth-first into fresh arrays, remapping indices.
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut edges: Vec<Edge> = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut first = self.nodes[child as usize].clone();
+        first.vl = 0;
+        nodes.push(first);
+        queue.push_back(child);
+        let mut new_idx = 0usize;
+        while let Some(old) = queue.pop_front() {
+            let n = &self.nodes[old as usize];
+            if n.status == Status::Expanded {
+                let es = n.edges_start as usize;
+                let new_start = edges.len() as u32;
+                for e in &self.edges[es..es + n.edges_len as usize] {
+                    let mut ne = *e;
+                    if e.child != NO_CHILD {
+                        let mut c = self.nodes[e.child as usize].clone();
+                        c.vl = 0;
+                        if c.status == Status::Pending {
+                            c.status = Status::Unexpanded;
+                        }
+                        ne.child = nodes.len() as u32;
+                        nodes.push(c);
+                        queue.push_back(e.child);
+                    }
+                    edges.push(ne);
+                }
+                nodes[new_idx].edges_start = new_start;
+            }
+            new_idx += 1;
+        }
+        self.nodes = nodes;
+        self.edges = edges;
+        self.full = false;
+        true
+    }
+
+    /// Moves leading from the root to a searched node whose position equals
+    /// `target` (ignoring the move counter), looking at most `max_depth` plies deep.
+    pub fn find_path(&self, target: &State, max_depth: usize) -> Option<Vec<Action>> {
+        if same_position(&self.nodes[0].state, target) {
+            return Some(Vec::new());
+        }
+        let mut frontier: Vec<(u32, Vec<Action>)> = vec![(0, Vec::new())];
+        for _ in 0..max_depth {
+            let mut next = Vec::new();
+            for (idx, path) in frontier {
+                let n = &self.nodes[idx as usize];
+                if n.status != Status::Expanded {
+                    continue;
+                }
+                let es = n.edges_start as usize;
+                for e in &self.edges[es..es + n.edges_len as usize] {
+                    if e.child == NO_CHILD {
+                        continue;
+                    }
+                    let mut p = path.clone();
+                    p.push(e.action);
+                    if same_position(&self.nodes[e.child as usize].state, target) {
+                        return Some(p);
+                    }
+                    next.push((e.child, p));
+                }
+            }
+            frontier = next;
+        }
+        None
     }
 
     #[inline]
@@ -165,6 +257,10 @@ impl Tree {
                     let ei = self.best_edge(cur, cfg, cur == 0);
                     let mut child = self.edges[ei].child;
                     if child == NO_CHILD {
+                        if self.nodes.len() == self.nodes.capacity() && self.nodes.try_reserve(1).is_err() {
+                            self.full = true;
+                            return Selection::Collision;
+                        }
                         let st = self.nodes[cur as usize].state.applied(self.edges[ei].action);
                         child = self.nodes.len() as u32;
                         self.nodes.push(Node::new(st));
@@ -282,6 +378,13 @@ impl Tree {
             for (p, x) in pri.iter_mut().zip(noise) {
                 *p = (1.0 - cfg.dirichlet_frac) * *p + cfg.dirichlet_frac * x / ns;
             }
+        }
+        if self.edges.try_reserve(legal.len()).is_err() {
+            // Out of memory: keep the evaluation but do not grow the tree.
+            self.full = true;
+            self.nodes[node as usize].status = Status::Unexpanded;
+            self.backup(path, -value, true);
+            return;
         }
         let start = self.edges.len() as u32;
         for (&a, &p) in legal.iter().zip(pri.iter()) {
@@ -422,6 +525,69 @@ mod tests {
         run(&mut tree, &SearchConfig::default(), 3000);
         let best = action_name(tree.root_children_sorted()[0].action, false);
         assert!(best == "d1h" || best == "e1h", "got {best}");
+    }
+
+    #[test]
+    fn reroot_keeps_subtree_statistics() {
+        let cfg = SearchConfig::default();
+        let mut tree = Tree::new(State::new());
+        run(&mut tree, &cfg, 2000);
+        let best = tree.root_children_sorted()[0].clone();
+        let pv_before = tree.pv(best.action, 6);
+        // Second move of the principal variation, for checking the subtree survives.
+        assert!(tree.reroot(best.action));
+        assert_eq!(tree.root_visits(), best.visits);
+        assert_eq!(tree.root().state, State::new().applied(best.action));
+        assert!(tree.nodes.iter().all(|n| n.vl == 0));
+        if pv_before.len() > 1 {
+            let reply = tree.root_children_sorted()[0].action;
+            assert_eq!(reply, pv_before[1]);
+        }
+        // Keep searching from the re-rooted tree: visits keep accumulating.
+        run(&mut tree, &cfg, best.visits + 500);
+        assert!(tree.root_visits() >= best.visits + 500);
+        // Every edge points inside the arrays and every child's state follows from its parent.
+        for (i, n) in tree.nodes.iter().enumerate() {
+            if n.status == Status::Expanded {
+                let es = n.edges_start as usize;
+                for e in &tree.edges[es..es + n.edges_len as usize] {
+                    if e.child != NO_CHILD {
+                        assert!((e.child as usize) < tree.nodes.len() && e.child as usize != i);
+                        assert_eq!(tree.nodes[e.child as usize].state, n.state.applied(e.action));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_path_two_plies() {
+        let cfg = SearchConfig::default();
+        let mut tree = Tree::new(State::new());
+        run(&mut tree, &cfg, 3000);
+        let a = tree.root_children_sorted()[0].action;
+        let mut tree2_target = State::new().applied(a);
+        // pick the reply with the most visits
+        let child_idx = {
+            let r = &tree.nodes[0];
+            let es = r.edges_start as usize;
+            tree.edges[es..es + r.edges_len as usize].iter().find(|e| e.action == a).unwrap().child
+        };
+        let c = &tree.nodes[child_idx as usize];
+        let es = c.edges_start as usize;
+        let reply = tree.edges[es..es + c.edges_len as usize]
+            .iter()
+            .filter(|e| e.child != NO_CHILD)
+            .max_by_key(|e| tree.nodes[e.child as usize].n)
+            .unwrap()
+            .action;
+        tree2_target.apply(reply);
+        tree2_target.ply = 999; // the move counter must not matter
+        assert_eq!(tree.find_path(&tree2_target, 2), Some(vec![a, reply]));
+        assert_eq!(tree.find_path(&tree2_target, 1), None);
+        let mut far = State::new();
+        far.pawn[0] = parse_square("a5").unwrap();
+        assert_eq!(tree.find_path(&far, 2), None);
     }
 
     #[test]

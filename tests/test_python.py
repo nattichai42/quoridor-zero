@@ -95,3 +95,44 @@ def test_engine_protocol_roundtrip():
     out.clear()
     eng.handle("makemove z9")
     assert out and out[0].startswith("log Warning")
+
+
+def test_tree_reuse_and_memory_limit():
+    from qzero.net import UniformEvaluator
+    from qzero.player import MctsPlayer
+
+    player = MctsPlayer(UniformEvaluator(), visits=400, batch=8)
+    st = qzero.State()
+    s = player.search(st)
+    total = s.visits
+    best = s.top_moves(1)[0]
+    # Searching the same position again reuses everything: no new work needed.
+    assert player.search(st).visits == total
+    # After the best move, the search starts from that move's subtree.
+    st.play(best["move"])
+    assert player.searcher.set_position(st) == best["visits"]
+    # Reuse can be switched off.
+    assert player.searcher.set_position(st, reuse=False) == 0
+    # A tiny memory budget stops the search early instead of growing forever.
+    player.searcher.set_memory_limit(1 << 20)
+    s = player.search(qzero.State(), visits=1_000_000)
+    assert s.full and s.visits < 1_000_000
+
+
+def test_engine_ponderlimit_and_reuse():
+    from qzero.engine import EngineSession
+    from qzero.net import UniformEvaluator
+
+    out = []
+    eng = EngineSession(UniformEvaluator(), out.append, visits=300, batch=8)
+    eng.handle("setoption name ponderlimit value 2000")
+    assert eng.ponder_visit_limit == 2000
+    eng.handle("setposition / / e1 e9 / 10 10 / 1")
+    eng.handle("go ponder")
+    eng.wait()  # stops by itself at the limit
+    visits = [int(l.split()[l.split().index("visits") + 1]) for l in out if l.startswith("info playertomove")]
+    assert visits[-1] >= 2000
+    out.clear()
+    eng.handle("go")  # the tree already holds >= 300 visits: answers immediately
+    eng.wait()
+    assert any(l.startswith("bestmove") for l in out)

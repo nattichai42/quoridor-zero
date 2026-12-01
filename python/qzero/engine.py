@@ -2,10 +2,12 @@
 
 Commands (one per line / WebSocket message):
 
-    setoption name <name> value <value>   visits, parallelism, multipv, notation
+    setoption name <name> value <value>   visits, parallelism, multipv, notation,
+                                          ponderlimit (visits for "go ponder"), reuse (true/false)
     setposition <h walls> / <v walls> / <p1> <p2> / <w1> <w2> / <1|2>
     makemove <move> [<move> ...]          play moves on the current position
-    go                                    search `visits` playouts, then "bestmove"
+    go                                    search until the tree has `visits` playouts, then "bestmove"
+                                          (visits already in the tree from earlier searches count)
     go ponder                             search until "stop", streaming info lines
     go visits <n>                         one-off visit budget
     stop                                  stop the current search
@@ -36,6 +38,9 @@ from ._core import State
 from .player import MctsPlayer, win_probability
 
 
+MAX_PONDER_LIMIT = 5_000_000
+
+
 class EngineSession:
     def __init__(
         self,
@@ -47,8 +52,11 @@ class EngineSession:
         glendenning: bool = False,
         ponder_visit_limit: int = 1_000_000,
         info_interval: float = 0.3,
+        memory_limit_mb: int = 4096,
     ):
         self.player = MctsPlayer(evaluator, visits=visits, batch=batch)
+        # Safety net: stop growing the search tree beyond this much memory.
+        self.player.searcher.set_memory_limit(memory_limit_mb * 1024 * 1024)
         self.send = send
         self.state = State()
         self.visits = visits
@@ -122,6 +130,11 @@ class EngineSession:
             self.multipv = max(1, int(value))
         elif name == "notation":
             self.glendenning = value.lower().startswith("glend")
+        elif name in ("ponderlimit", "analysislimit"):
+            # Visits at which "go ponder" stops (about 1.4 KB of memory per visit).
+            self.ponder_visit_limit = max(1000, min(MAX_PONDER_LIMIT, int(float(value))))
+        elif name == "reuse":
+            self.player.reuse = value.lower() not in ("false", "0", "off", "no")
         # Other options sent by the site (display, alternative_action_threshold) are ignored.
 
     # ------------------------------------------------------------------
@@ -163,6 +176,8 @@ class EngineSession:
         searcher = self.player.search(
             state, visits=visits, should_stop=self._stop.is_set, on_progress=progress, progress_interval=self.info_interval
         )
+        if searcher.full:
+            self.log("Info", f"search stopped at {searcher.visits} visits: memory limit reached")
         if report_best:
             best = searcher.best_action()
             if best is None:

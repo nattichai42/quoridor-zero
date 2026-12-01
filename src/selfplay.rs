@@ -7,6 +7,8 @@
 //! the rest get a cheap search and are only played.
 
 use crate::game::*;
+#[cfg(test)]
+use crate::game;
 use crate::mcts::*;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -336,29 +338,59 @@ pub struct Searcher {
     pub cfg: SearchConfig,
     pending: Vec<Pending>,
     rng: SmallRng,
+    max_bytes: usize,
 }
 
 impl Searcher {
     pub fn new(cfg: SearchConfig, seed: u64) -> Self {
-        Searcher { tree: Tree::new(State::new()), cfg, pending: Vec::new(), rng: SmallRng::seed_from_u64(seed) }
+        Searcher { tree: Tree::new(State::new()), cfg, pending: Vec::new(), rng: SmallRng::seed_from_u64(seed), max_bytes: 0 }
     }
 
-    pub fn set_position(&mut self, st: State) {
-        self.pending.clear();
+    /// Search from `st`. If `st` is the current root or a position up to two
+    /// moves below it that the tree already explored, that part of the tree is
+    /// kept (tree reuse); otherwise the search starts from scratch.
+    /// Returns the number of visits carried over.
+    pub fn set_position(&mut self, st: State) -> u32 {
+        self.set_position_reuse(st, true)
+    }
+
+    pub fn set_position_reuse(&mut self, st: State, reuse: bool) -> u32 {
+        for p in std::mem::take(&mut self.pending) {
+            self.tree.cancel(p.node, &p.path);
+        }
+        if reuse {
+            if let Some(path) = self.tree.find_path(&st, 2) {
+                if path.iter().all(|&a| self.tree.reroot(a)) {
+                    self.tree.nodes[0].state = st;
+                    return self.tree.root_visits();
+                }
+            }
+        }
         self.tree.reset(st);
+        0
     }
 
-    /// Start a fresh search from the position after `action`.
-    pub fn advance(&mut self, action: Action) {
+    /// Search from the position after `action`, keeping that subtree.
+    pub fn advance(&mut self, action: Action) -> u32 {
         let st = self.tree.root().state.applied(action);
-        self.set_position(st);
+        self.set_position(st)
+    }
+
+    /// Bytes of tree memory after which `prepare` hands out no more leaves (0 = no limit).
+    pub fn set_memory_limit(&mut self, bytes: usize) {
+        self.max_bytes = bytes;
+    }
+
+    /// True when the search cannot grow any further (memory limit or allocation failure).
+    pub fn is_full(&self) -> bool {
+        self.tree.full || (self.max_bytes > 0 && self.tree.memory_bytes() >= self.max_bytes)
     }
 
     /// Collect up to `max_leaves` leaves. Returns their input planes.
     pub fn prepare(&mut self, max_leaves: usize) -> Vec<f32> {
         assert!(self.pending.is_empty(), "apply() must be called after prepare()");
         let mut feat = Vec::new();
-        if self.tree.root().state.winner().is_some() {
+        if self.tree.root().state.winner().is_some() || self.is_full() {
             return feat;
         }
         let mut attempts = 0;
@@ -375,6 +407,9 @@ impl Searcher {
                 }
                 Selection::Terminal => {}
                 Selection::Collision => {
+                    if self.tree.full {
+                        break;
+                    }
                     // With few visits collisions are common; stop early.
                     if self.pending.len() * 2 >= max_leaves || attempts > max_leaves {
                         break;
@@ -412,6 +447,48 @@ impl Searcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search_uniform(s: &mut Searcher, visits: u32) {
+        while s.tree.root_visits() < visits {
+            let f = s.prepare(8);
+            let n = f.len() / FEAT_LEN;
+            if n == 0 {
+                break;
+            }
+            s.apply(&vec![0.0; n * NUM_ACTIONS], &vec![0.0; n]).unwrap();
+        }
+    }
+
+    #[test]
+    fn searcher_reuses_tree_across_moves() {
+        let mut s = Searcher::new(SearchConfig::default(), 1);
+        assert_eq!(s.set_position(State::new()), 0);
+        search_uniform(&mut s, 1500);
+        let total = s.tree.root_visits();
+        assert!(total >= 1500);
+        let first = s.tree.root_children_sorted()[0].clone();
+        // Same position again (e.g. a repeated "setposition"): everything is kept.
+        assert_eq!(s.set_position(State::new()), total);
+        // One move later: the child's subtree is kept.
+        let st = State::new().applied(first.action);
+        assert_eq!(s.set_position(st), first.visits);
+        // A position the tree never saw: fresh start.
+        let mut other = State::new();
+        other.pawn[0] = game::parse_square("a3").unwrap();
+        assert_eq!(s.set_position(other), 0);
+        assert_eq!(s.set_position_reuse(State::new(), false), 0);
+    }
+
+    #[test]
+    fn memory_limit_stops_search() {
+        let mut s = Searcher::new(SearchConfig::default(), 1);
+        s.set_position(State::new());
+        s.set_memory_limit(1 << 20); // 1 MiB: a few hundred visits
+        search_uniform(&mut s, 100_000);
+        assert!(s.is_full());
+        assert!(s.tree.root_visits() < 100_000);
+        assert!(s.prepare(8).is_empty());
+    }
 
     #[test]
     fn selfplay_runs_with_uniform_net() {

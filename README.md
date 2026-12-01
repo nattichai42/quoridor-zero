@@ -218,6 +218,8 @@ cannot be pointed at this server; use the local board instead.
 | `setoption name parallelism value 32` | leaves per network batch |
 | `setoption name multipv value 5` | number of lines reported |
 | `setoption name notation value glendenning` | wall notation (`official` default) |
+| `setoption name ponderlimit value 500000` | visits at which `go ponder` stops (default 1M on the server, 100k in the browser; max 5M / 500k) |
+| `setoption name reuse value false` | turn off tree reuse (on by default) |
 | `setposition e3d5 / f6 / e2 e8 / 8 9 / 1` | h walls / v walls / pawns / walls left / player to move |
 | `makemove e2 e3h` | play moves on the current position |
 | `go` · `go visits 500` | search, then `bestmove <move>` |
@@ -228,6 +230,15 @@ cannot be pointed at this server; use the local board instead.
 Output: `info playertomove 1 score 0.6120 visits 4096 depth 14 time 850`,
 `info multipv 1 score 0.6120 visits 2100 visitspct 0.5127 pv e2 e8 e3 …`,
 `bestmove e2`. `score` is the win probability of the side to move.
+
+**Tree reuse.** When the new position is the previous root, or one or two moves below it, the engine
+keeps that part of its search tree, so analysis continues where it was and an engine move in an
+already-analysed line can be instant. Visit counts (for `go` and the analysis limit) include the
+carried-over visits.
+
+**Memory.** The tree needs about 1.4 KB per visit. Besides the visit limits, the search stops cleanly
+at a memory budget (4 GB on the server, 1.5 GB in the browser) or if the system refuses more memory,
+and reports `log Info: search stopped at N visits: memory limit`.
 
 ### Notation
 

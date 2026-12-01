@@ -21,10 +21,13 @@ class MctsPlayer:
         fpu_reduction: float = 0.25,
         policy_temp: float = 1.0,
         seed: int = 0,
+        reuse: bool = True,
     ):
         self.evaluator = evaluator
         self.visits = visits
         self.batch = batch
+        # Keep the part of the previous search tree that leads to the new position.
+        self.reuse = reuse
         self.searcher = Searcher(cpuct=cpuct, fpu_reduction=fpu_reduction, policy_temp=policy_temp, seed=seed)
 
     def effective_batch(self, visits: int) -> int:
@@ -40,9 +43,13 @@ class MctsPlayer:
         progress_interval: float = 0.25,
         max_seconds: Optional[float] = None,
     ) -> Searcher:
-        """Search `state` until `visits` (None = unlimited) or `should_stop()` is true."""
+        """Search `state` until the tree holds `visits` playouts or `should_stop()` is true.
+
+        With tree reuse, playouts carried over from earlier searches count, so a
+        position that was already explored returns sooner.
+        """
         s = self.searcher
-        s.set_position(state)
+        s.set_position(state, reuse=self.reuse)
         if state.winner is not None:
             return s
         target = self.visits if visits is None else visits
@@ -53,6 +60,8 @@ class MctsPlayer:
                 break
             if max_seconds is not None and time.monotonic() - start > max_seconds:
                 break
+            if s.full:
+                break  # memory limit reached
             before = s.visits
             remaining = (target - s.visits) if target > 0 else self.batch
             planes = s.prepare(min(self.effective_batch(target if target > 0 else 10**9), max(1, remaining)))

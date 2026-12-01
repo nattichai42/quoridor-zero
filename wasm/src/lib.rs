@@ -74,9 +74,30 @@ impl Engine {
         self.searcher.cfg.policy_temp = policy_temp;
     }
 
-    /// Start a new search from the current position.
-    pub fn start_search(&mut self) {
-        self.searcher.set_position(self.state);
+    /// Start searching the current position. The part of the previous search
+    /// tree that leads to it (same position, or up to two moves later) is kept.
+    /// Returns the number of visits carried over.
+    pub fn start_search(&mut self) -> u32 {
+        self.searcher.set_position(self.state)
+    }
+
+    /// Forget the search tree.
+    pub fn clear_tree(&mut self) {
+        self.searcher.set_position_reuse(self.state, false);
+    }
+
+    /// Stop growing the tree beyond this many megabytes (0 = no limit).
+    pub fn set_memory_limit_mb(&mut self, mb: u32) {
+        self.searcher.set_memory_limit(mb as usize * 1024 * 1024);
+    }
+
+    /// True when the search cannot grow further (memory limit or allocation failure).
+    pub fn is_full(&self) -> bool {
+        self.searcher.is_full()
+    }
+
+    pub fn memory_mb(&self) -> f64 {
+        self.searcher.tree.memory_bytes() as f64 / (1024.0 * 1024.0)
     }
 
     /// Collect up to `max_leaves` positions to evaluate; returns their input planes
