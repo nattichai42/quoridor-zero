@@ -87,6 +87,10 @@ iter 27: 178 games (avg 69 plies, capped 0%), policy 1.846 (target entropy 1.357
 * **time: net X% / search Y%** — where self-play time goes. Mostly *net* means the GPU is the
   bottleneck (more or faster GPUs help); mostly *search* means the CPU is (more CPU cores help).
   `GPU busy` is shown when NVML is available (`pip install nvidia-ml-py`).
+* **Inference mode** — at startup on CUDA the trainer times mixed precision (`autocast`) against
+  `fp16` (batch norm folded into the convolutions, 16-bit weights, channels-last layout), checks
+  both against fp32 and keeps the faster (`Choosing inference mode:` in the log). Force one with
+  `--infer-mode autocast|fp16|fp32`.
 * **Multiple GPUs** — self-play uses every visible GPU (`--gpus N` to limit), with `--games` parallel
   games per GPU; training itself runs on the first GPU.
 * **vs heuristic:2** — every `--eval-every` iterations the current network
@@ -307,6 +311,25 @@ search = player.search(st)
 for m in search.top_moves(3):
     print(m["move"], m["visits"], round((m["q"] + 1) / 2, 3), " ".join(m["pv"]))
 ```
+
+## Performance notes
+
+Per position, the search core does PUCT selection, expansion and network-input encoding, which
+includes finding every legal wall. Measured on one CPU core with `cargo run --release
+--no-default-features --example bench`:
+
+| | before optimisation | now |
+|---|---|---|
+| legal walls | 19.5 µs | 0.45 µs |
+| encode (input planes + legal moves) | 19.9 µs | 0.96 µs |
+| whole self-play step | 50.3 µs | 3.4 µs |
+
+How: bitboard flood fills (the board as a 128-bit mask, one shift per direction) instead of
+square-by-square searches; exact path checks only for walls that cross a shortest path *and*
+touch existing walls or the edge in two or more points (only those can close a loop); distance
+maps shared between encoding and wall legality; move selection that looks up only searched children.
+Tests compare the optimised code with the original implementations on more than 20,000 random
+positions (identical legal moves, distances and selections), and self-play games are unchanged.
 
 ## Code map
 

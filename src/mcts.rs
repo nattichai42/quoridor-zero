@@ -273,45 +273,69 @@ impl Tree {
         }
     }
 
+    /// PUCT choice at `node`. Same result as the plain two-loop version (kept in
+    /// the tests as `best_edge_reference`), including tie-breaking towards the
+    /// earliest edge, but child nodes are only looked up for searched moves.
     fn best_edge(&self, node: u32, cfg: &SearchConfig, is_root: bool) -> usize {
         let p = &self.nodes[node as usize];
         let start = p.edges_start as usize;
         let end = start + p.edges_len as usize;
         let parent_visits = (p.n + p.vl).max(1) as f32;
         let sqrt_n = parent_visits.sqrt();
+        // Pass 1: searched children (score independent of FPU) and visited prior mass.
         let mut visited_mass = 0.0f32;
-        for e in &self.edges[start..end] {
-            if e.child != NO_CHILD {
-                let c = &self.nodes[e.child as usize];
-                if c.n + c.vl > 0 {
-                    visited_mass += e.prior();
-                }
-            }
-        }
-        let red = if is_root { cfg.fpu_reduction_root } else { cfg.fpu_reduction };
-        let fpu = p.q_to_move() - red * visited_mass.sqrt();
-        let mut best = start;
-        let mut best_score = f32::NEG_INFINITY;
+        let mut visited = [0u64; 4]; // edges (relative index) with n + vl > 0
+        let mut best_v = usize::MAX;
+        let mut best_v_score = f32::NEG_INFINITY;
         for (i, e) in self.edges[start..end].iter().enumerate() {
-            let (q, nv) = if e.child != NO_CHILD {
+            if e.child != NO_CHILD {
                 let c = &self.nodes[e.child as usize];
                 let nv = c.n + c.vl;
                 if nv > 0 {
-                    ((c.w - c.vl as f32) / nv as f32, nv)
-                } else {
-                    (fpu, 0)
+                    visited_mass += e.prior();
+                    visited[i >> 6] |= 1 << (i & 63);
+                    let q = (c.w - c.vl as f32) / nv as f32;
+                    let score = q + cfg.cpuct * e.prior() * sqrt_n / (1.0 + nv as f32);
+                    if score > best_v_score {
+                        best_v_score = score;
+                        best_v = i;
+                    }
                 }
-            } else {
-                (fpu, 0)
-            };
-            let u = cfg.cpuct * e.prior() * sqrt_n / (1.0 + nv as f32);
-            let score = q + u;
-            if score > best_score {
-                best_score = score;
-                best = start + i;
             }
         }
-        best
+        // Pass 2: unsearched moves all share the FPU value.
+        let red = if is_root { cfg.fpu_reduction_root } else { cfg.fpu_reduction };
+        let fpu = p.q_to_move() - red * visited_mass.sqrt();
+        let mut best_u = usize::MAX;
+        let mut best_u_score = f32::NEG_INFINITY;
+        let mut best_u_prior = 0u16;
+        for (i, e) in self.edges[start..end].iter().enumerate() {
+            if visited[i >> 6] >> (i & 63) & 1 != 0 {
+                continue;
+            }
+            // Scores rise with the prior, so only a larger prior can win (ties keep the earliest).
+            if best_u != usize::MAX && e.prior_q <= best_u_prior {
+                continue;
+            }
+            let score = fpu + cfg.cpuct * e.prior() * sqrt_n / (1.0 + 0.0);
+            if score > best_u_score {
+                best_u_score = score;
+                best_u = i;
+                best_u_prior = e.prior_q;
+            }
+        }
+        let pick = match (best_v, best_u) {
+            (usize::MAX, u) => u,
+            (v, usize::MAX) => v,
+            (v, u) => {
+                if best_u_score > best_v_score || (best_u_score == best_v_score && u < v) {
+                    u
+                } else {
+                    v
+                }
+            }
+        };
+        start + if pick == usize::MAX { 0 } else { pick }
     }
 
     /// Add `value` (from the point of view of the player who moved into the
@@ -388,7 +412,8 @@ impl Tree {
         }
         let start = self.edges.len() as u32;
         for (&a, &p) in legal.iter().zip(pri.iter()) {
-            self.edges.push(Edge { child: NO_CHILD, action: a, prior_q: (p * 65535.0).round() as u16 });
+            // p is in [0, 1]: adding 0.5 and truncating rounds to nearest without a libm call.
+            self.edges.push(Edge { child: NO_CHILD, action: a, prior_q: (p * 65535.0 + 0.5) as u16 });
         }
         let n = &mut self.nodes[node as usize];
         n.edges_start = start;
@@ -475,6 +500,52 @@ impl Tree {
 }
 
 #[cfg(test)]
+impl Tree {
+    /// The original PUCT loop, used to check `best_edge`.
+    pub(crate) fn best_edge_reference(&self, node: u32, cfg: &SearchConfig, is_root: bool) -> usize {
+        let p = &self.nodes[node as usize];
+        let start = p.edges_start as usize;
+        let end = start + p.edges_len as usize;
+        let parent_visits = (p.n + p.vl).max(1) as f32;
+        let sqrt_n = parent_visits.sqrt();
+        let mut visited_mass = 0.0f32;
+        for e in &self.edges[start..end] {
+            if e.child != NO_CHILD {
+                let c = &self.nodes[e.child as usize];
+                if c.n + c.vl > 0 {
+                    visited_mass += e.prior();
+                }
+            }
+        }
+        let red = if is_root { cfg.fpu_reduction_root } else { cfg.fpu_reduction };
+        let fpu = p.q_to_move() - red * visited_mass.sqrt();
+        let mut best = start;
+        let mut best_score = f32::NEG_INFINITY;
+        for (i, e) in self.edges[start..end].iter().enumerate() {
+            let (q, nv) = if e.child != NO_CHILD {
+                let c = &self.nodes[e.child as usize];
+                let nv = c.n + c.vl;
+                if nv > 0 {
+                    ((c.w - c.vl as f32) / nv as f32, nv)
+                } else {
+                    (fpu, 0)
+                }
+            } else {
+                (fpu, 0)
+            };
+            let u = cfg.cpuct * e.prior() * sqrt_n / (1.0 + nv as f32);
+            let score = q + u;
+            if score > best_score {
+                best_score = score;
+                best = start + i;
+            }
+        }
+        best
+    }
+
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rand::SeedableRng;
@@ -525,6 +596,51 @@ mod tests {
         run(&mut tree, &SearchConfig::default(), 3000);
         let best = action_name(tree.root_children_sorted()[0].action, false);
         assert!(best == "d1h" || best == "e1h", "got {best}");
+    }
+
+    #[test]
+    fn best_edge_matches_reference() {
+        use rand::Rng;
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(5);
+        let mut checked = 0;
+        for round in 0..40 {
+            let mut cfg = SearchConfig::default();
+            cfg.fpu_reduction = [0.0, 0.25, 0.5][round % 3];
+            cfg.fpu_reduction_root = [0.0, 0.25][round % 2];
+            let mut tree = Tree::new(State::new());
+            // Random (non-uniform) priors and values; some selections left pending
+            // so that virtual losses are in play.
+            let mut pending = Vec::new();
+            for step in 0..600 {
+                match tree.select(&cfg) {
+                    Selection::Eval { node, path } => {
+                        if step % 7 == 3 && pending.len() < 8 {
+                            pending.push((node, path));
+                            continue;
+                        }
+                        let st = tree.nodes[node as usize].state;
+                        let legal = st.legal_vec();
+                        let logits: Vec<f32> = (0..NUM_ACTIONS).map(|_| rng.gen_range(-3.0..3.0)).collect();
+                        let v = rng.gen_range(-1.0..1.0);
+                        tree.expand(node, &path, &legal, &logits, v, &cfg, &mut rng);
+                    }
+                    _ => {}
+                }
+                for idx in 0..tree.nodes.len() as u32 {
+                    if tree.nodes[idx as usize].status == Status::Expanded && rng.gen::<f32>() < 0.05 {
+                        assert_eq!(
+                            tree.best_edge(idx, &cfg, idx == 0),
+                            tree.best_edge_reference(idx, &cfg, idx == 0)
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+            for (node, path) in pending {
+                tree.cancel(node, &path);
+            }
+        }
+        assert!(checked > 1000, "{checked}");
     }
 
     #[test]

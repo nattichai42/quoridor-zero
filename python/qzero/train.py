@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import copy
 import os
 import threading
 import time
@@ -30,7 +29,17 @@ import torch
 import torch.nn.functional as F
 
 from ._core import SelfPlay
-from .net import Evaluator, NetConfig, QNet, mirror_batch, pick_device, save_checkpoint
+from .net import (
+    INFER_MODES,
+    Evaluator,
+    NetConfig,
+    QNet,
+    benchmark_inference_modes,
+    inference_copy,
+    mirror_batch,
+    pick_device,
+    save_checkpoint,
+)
 
 PRESETS: dict[str, dict] = {
     # Small enough to make progress on a laptop CPU in a few hours.
@@ -371,6 +380,7 @@ def main(argv=None) -> None:
         ("value_weight", float), ("q_weight", float), ("eval_every", int), ("eval_games", int),
         ("eval_visits", int), ("eval_opponent", str), ("snapshot_every", int), ("device", str), ("seed", int),
         ("bootstrap_games", int), ("bootstrap_epochs", float), ("gpus", str),
+        ("infer_mode", str),
     ]:
         ap.add_argument("--" + name.replace("_", "-"), dest=name, type=typ, default=None)
     ap.add_argument("--compile", action="store_true", default=None, help="torch.compile the network (CUDA)")
@@ -432,14 +442,38 @@ def main(argv=None) -> None:
         want = cfg.get("gpus", "auto")
         n_use = n_gpu if want in (None, "auto") else max(1, min(int(want), n_gpu))
         devices = [torch.device("cuda", i) for i in range(n_use)]
-    replicas = [model] + [copy.deepcopy(model).to(d).eval() for d in devices[1:]]
+    pipeline = cfg.get("pipeline")
+    if pipeline is None:
+        pipeline = device.type == "cuda"
+    per_device = 2 if pipeline and cfg["games"] >= 2 else 1
 
-    def sync_replicas() -> None:
-        state = model.state_dict()
-        for r in replicas[1:]:
-            r.load_state_dict(state)
+    # Inference precision for self-play. "auto" times the candidates on this GPU,
+    # checks their outputs against fp32 and keeps the fastest.
+    infer_mode = cfg.get("infer_mode") or "auto"
+    if infer_mode not in INFER_MODES + ("auto",):
+        raise SystemExit(f"--infer-mode must be one of auto, {', '.join(INFER_MODES)}")
+    if infer_mode == "auto":
+        if device.type == "cuda":
+            print("Choosing inference mode:")
+            infer_mode = benchmark_inference_modes(
+                model, devices[0], batch=max(1, cfg["games"] // per_device), modes=("autocast", "fp16")
+            )
+        else:
+            infer_mode = "fp32"
+    print(f"Self-play inference: {infer_mode}")
 
-    compiled = [torch.compile(r) if cfg.get("compile") else r for r in replicas]
+    # Separate inference copies of the network for every self-play device,
+    # rebuilt from the training network after each training phase.
+    infer_models: list = []
+
+    def refresh_inference() -> None:
+        infer_models.clear()
+        for d in devices:
+            m = inference_copy(model, d, infer_mode)
+            infer_models.append(torch.compile(m) if cfg.get("compile") else m)
+        for ev in evaluators:
+            ev.model = infer_models[devices.index(ev.device) if ev.device in devices else 0]
+
     if len(devices) > 1:
         print(f"Self-play on {len(devices)} GPUs: " + ", ".join(torch.cuda.get_device_name(d) for d in devices))
 
@@ -456,14 +490,11 @@ def main(argv=None) -> None:
     if loaded:
         print(f"Loaded {loaded} samples from {len(data_files)} data files")
 
-    pipeline = cfg.get("pipeline")
-    if pipeline is None:
-        pipeline = device.type == "cuda"
-    per_device = 2 if pipeline and cfg["games"] >= 2 else 1
     # `games` is the number of parallel games per self-play device.
     groups, evaluators = [], []
+    refresh_inference()
     for di, dev in enumerate(devices):
-        ev = Evaluator(compiled[di], dev)
+        ev = Evaluator(infer_models[di], dev, mode=infer_mode)
         for g in range(per_device):
             gid = di * per_device + g
             groups.append(
@@ -495,7 +526,7 @@ def main(argv=None) -> None:
         steps = max(1, math.ceil(len(bz) * cfg["bootstrap_epochs"] / cfg["batch_size"]))
         losses = train_steps(model, opt, bbuf, steps, {**cfg, "q_weight": 0.0}, device, rng, scaler)
         save_checkpoint(run / "bootstrap.pt", model, iteration=0, config=cfg)
-        sync_replicas()
+        refresh_inference()
         print(
             f"Warm start done: {len(bz)} positions, {steps} steps, policy {losses['policy_loss']:.3f}, "
             f"value {losses['value_loss']:.3f}, {time.time() - t0:.0f}s",
@@ -526,7 +557,7 @@ def main(argv=None) -> None:
         steps = max(1, math.ceil(len(z) * cfg["sample_reuse"] / cfg["batch_size"]))
         t1 = time.time()
         losses = train_steps(model, opt, buf, steps, cfg, device, rng, scaler)
-        sync_replicas()
+        refresh_inference()
         train_time = time.time() - t1
 
         ckpt_extra = dict(iteration=iteration, optimizer=opt.state_dict(), config=cfg)

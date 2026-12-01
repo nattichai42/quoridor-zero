@@ -154,13 +154,69 @@ def pick_device(name: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
-class Evaluator:
-    """Runs the network on numpy batches coming from the Rust search."""
+INFER_MODES = ("fp32", "autocast", "fp16")
 
-    def __init__(self, model: QNet, device: torch.device | str = "cpu", half: bool | None = None):
+
+def fuse_batchnorm(model: QNet) -> QNet:
+    """Fold every BatchNorm into the convolution before it (inference only).
+
+    Gives the same outputs with fewer GPU kernels, and keeps 16-bit inference
+    well-conditioned (no tiny variances in half precision).
+    """
+    from torch.nn.utils.fusion import fuse_conv_bn_eval
+
+    m = model.eval()
+    m.stem[0] = fuse_conv_bn_eval(m.stem[0], m.stem[1])
+    m.stem[1] = nn.Identity()
+    for blk in m.blocks:
+        blk.conv1 = fuse_conv_bn_eval(blk.conv1, blk.bn1)
+        blk.bn1 = nn.Identity()
+        blk.conv2 = fuse_conv_bn_eval(blk.conv2, blk.bn2)
+        blk.bn2 = nn.Identity()
+    m.p_conv = fuse_conv_bn_eval(m.p_conv, m.p_bn)
+    m.p_bn = nn.Identity()
+    m.v_conv = fuse_conv_bn_eval(m.v_conv, m.v_bn)
+    m.v_bn = nn.Identity()
+    return m
+
+
+def inference_copy(model: QNet, device: torch.device | str, mode: str) -> nn.Module:
+    """A separate copy of `model` prepared for fast inference in `mode`:
+
+    * ``fp32``: plain copy;
+    * ``autocast``: plain copy, run under CUDA mixed precision;
+    * ``fp16``: batch norm folded into the convolutions, 16-bit weights,
+      channels-last memory layout (tensor-core friendly).
+    """
+    import copy
+
+    m = copy.deepcopy(model).eval()
+    if mode == "fp16":
+        m = fuse_batchnorm(m).to(device).half().to(memory_format=torch.channels_last)
+    else:
+        m = m.to(device)
+    for p_ in m.parameters():
+        p_.requires_grad_(False)
+    return m
+
+
+class Evaluator:
+    """Runs the network on numpy batches coming from the Rust search.
+
+    `mode` is one of INFER_MODES (default: autocast on CUDA, fp32 elsewhere).
+    For ``fp16`` pass a model prepared with `inference_copy(..., "fp16")`.
+    """
+
+    def __init__(self, model: nn.Module, device: torch.device | str = "cpu", half: bool | None = None,
+                 mode: str | None = None):
         self.device = torch.device(device)
         self.model = model.to(self.device).eval()
-        self.half = (self.device.type == "cuda") if half is None else half
+        if mode is None:
+            use_half = (self.device.type == "cuda") if half is None else half
+            mode = "autocast" if use_half else "fp32"
+        assert mode in INFER_MODES, mode
+        self.mode = mode
+        self.half = mode == "autocast"  # kept for backward compatibility
 
     @classmethod
     def from_checkpoint(cls, path, device: str = "auto") -> "Evaluator":
@@ -171,7 +227,9 @@ class Evaluator:
     @torch.inference_mode()
     def __call__(self, planes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         x = torch.from_numpy(planes).to(self.device, non_blocking=True)
-        if self.half:
+        if self.mode == "fp16":
+            logits, v = self.model(x.half().contiguous(memory_format=torch.channels_last))
+        elif self.mode == "autocast":
             with torch.autocast(device_type=self.device.type, dtype=torch.float16):
                 logits, v = self.model(x)
         else:
@@ -180,6 +238,55 @@ class Evaluator:
             np.ascontiguousarray(logits.float().cpu().numpy(), dtype=np.float32),
             np.ascontiguousarray(v.float().cpu().numpy(), dtype=np.float32),
         )
+
+
+def benchmark_inference_modes(model: QNet, device: torch.device, batch: int, modes=("autocast", "fp16"),
+                              repeats: int = 20, log=print) -> str:
+    """Time each inference mode on `device` with a realistic batch and check its
+    outputs against fp32. Returns the fastest mode that passed (falls back to
+    the first mode if none did)."""
+    import time
+
+    from ._core import State
+
+    rng = np.random.default_rng(0)
+    planes = []
+    for _ in range(batch):
+        st = State()
+        for _ in range(int(rng.integers(0, 50))):
+            legal = st.legal_actions()
+            if not legal or st.winner is not None:
+                break
+            st.play(int(legal[rng.integers(len(legal))]))
+        planes.append(st.encode())
+    x = np.stack(planes).astype(np.float32)
+    ref_l, ref_v = Evaluator(inference_copy(model, device, "fp32"), device, mode="fp32")(x)
+    results = {}
+    for mode in modes:
+        try:
+            ev = Evaluator(inference_copy(model, device, mode), device, mode=mode)
+            ev(x)  # warm-up (cuDNN autotuning)
+            l, v = ev(x)
+            err_l = float(np.abs(l - ref_l).max())
+            err_v = float(np.abs(v - ref_v).max())
+            if not (np.isfinite(l).all() and np.isfinite(v).all()) or err_l > 0.25 or err_v > 0.05:
+                log(f"  inference mode {mode}: outputs differ too much (logits {err_l:.3f}, value {err_v:.3f}); skipped")
+                continue
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t = time.perf_counter()
+            for _ in range(repeats):
+                ev(x)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            rate = repeats * batch / (time.perf_counter() - t)
+            results[mode] = rate
+            log(f"  inference mode {mode}: {rate:,.0f} evals/s (max diff vs fp32: logits {err_l:.4f}, value {err_v:.4f})")
+        except Exception as e:  # unsupported on this hardware / build
+            log(f"  inference mode {mode}: failed ({type(e).__name__}: {e}); skipped")
+    if not results:
+        return modes[0]
+    return max(results, key=results.get)
 
 
 class UniformEvaluator:

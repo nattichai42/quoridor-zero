@@ -104,7 +104,10 @@ struct Slot {
     full: bool,
     records: Vec<Record>,
     pending: Vec<Pending>,
+    /// Input planes of the pending leaves (first `feat_used` floats are valid;
+    /// the buffer is reused between rounds without clearing).
     feat: Vec<f32>,
+    feat_used: usize,
     rng: SmallRng,
     samples: Vec<Sample>,
     results: Vec<GameResult>,
@@ -121,6 +124,7 @@ impl Slot {
             records: Vec::new(),
             pending: Vec::new(),
             feat: Vec::new(),
+            feat_used: 0,
             rng: SmallRng::seed_from_u64(seed),
             samples: Vec::new(),
             results: Vec::new(),
@@ -134,7 +138,7 @@ impl Slot {
     }
 
     fn gather(&mut self, cfg: &SelfPlayConfig, noisy: &SearchConfig, plain: &SearchConfig) {
-        self.feat.clear();
+        self.feat_used = 0;
         debug_assert!(self.pending.is_empty());
         loop {
             if self.target == 0 {
@@ -149,10 +153,14 @@ impl Slot {
                 match self.tree.select(scfg) {
                     Selection::Eval { node, path } => {
                         let st = self.tree.nodes[node as usize].state;
-                        let off = self.feat.len();
-                        self.feat.resize(off + FEAT_LEN, 0.0);
+                        let off = self.feat_used;
+                        if self.feat.len() < off + FEAT_LEN {
+                            self.feat.resize(off + FEAT_LEN, 0.0);
+                        }
+                        self.feat_used = off + FEAT_LEN;
                         let mut legal = Vec::with_capacity(140);
-                        st.encode(&mut self.feat[off..], &mut legal);
+                        // encode() writes every value, so stale buffer contents are fine.
+                        st.encode(&mut self.feat[off..off + FEAT_LEN], &mut legal);
                         self.pending.push(Pending { node, path, legal });
                     }
                     Selection::Terminal => {}
@@ -277,7 +285,7 @@ impl SelfPlay {
         let total: usize = self.counts.iter().sum();
         let mut out = Vec::with_capacity(total * FEAT_LEN);
         for s in &self.slots {
-            out.extend_from_slice(&s.feat);
+            out.extend_from_slice(&s.feat[..s.feat_used]);
         }
         out
     }

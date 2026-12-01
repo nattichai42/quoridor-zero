@@ -167,70 +167,20 @@ impl State {
         }
     }
 
+    /// Open edges of every square for the current walls (bitboards).
+    #[inline]
+    pub fn open(&self) -> Open {
+        Open::from_walls(self.hwalls, self.vwalls)
+    }
+
     /// Distance (in steps, ignoring pawns) from every square to `player`'s goal row.
     pub fn distance_map(&self, player: usize) -> [u8; NSQ] {
-        let mut dist = [UNREACHABLE; NSQ];
-        let mut queue = [0u8; NSQ];
-        let (mut head, mut tail) = (0usize, 0usize);
-        let row = Self::goal_row(player);
-        for c in 0..9 {
-            let s = (row * 9 + c) as u8;
-            dist[s as usize] = 0;
-            queue[tail] = s;
-            tail += 1;
-        }
-        while head < tail {
-            let s = queue[head];
-            head += 1;
-            let d = dist[s as usize] + 1;
-            for dir in 0..4 {
-                if let Some(n) = self.step(s, dir) {
-                    if dist[n as usize] == UNREACHABLE {
-                        dist[n as usize] = d;
-                        queue[tail] = n;
-                        tail += 1;
-                    }
-                }
-            }
-        }
-        dist
+        self.open().distance_map(goal_mask(player))
     }
 
     /// Shortest distance from `player`'s pawn to their goal row (UNREACHABLE if none).
     pub fn distance(&self, player: usize) -> u8 {
-        let start = self.pawn[player];
-        let row = Self::goal_row(player) as u8;
-        if start / 9 == row {
-            return 0;
-        }
-        let mut seen: u128 = 1u128 << start;
-        let mut queue = [0u8; NSQ];
-        let mut dist = [0u8; NSQ];
-        let (mut head, mut tail) = (0usize, 1usize);
-        queue[0] = start;
-        while head < tail {
-            let s = queue[head];
-            head += 1;
-            for dir in 0..4 {
-                if let Some(n) = self.step(s, dir) {
-                    if seen >> n & 1 == 0 {
-                        if n / 9 == row {
-                            return dist[s as usize] + 1;
-                        }
-                        seen |= 1u128 << n;
-                        dist[n as usize] = dist[s as usize] + 1;
-                        queue[tail] = n;
-                        tail += 1;
-                    }
-                }
-            }
-        }
-        UNREACHABLE
-    }
-
-    #[inline]
-    fn has_path(&self, player: usize) -> bool {
-        self.distance(player) != UNREACHABLE
+        self.open().distance(1u128 << self.pawn[player], goal_mask(player))
     }
 
     /// Wall slots that would cut at least one edge of one shortest path of
@@ -280,55 +230,111 @@ impl State {
     }
 
     /// Does a horizontal wall at `slot` overlap or cross an existing wall?
-    #[inline]
+    /// (Reference for `fitting_slots`, used by the tests.)
+    #[cfg(test)]
     fn h_fits(&self, slot: usize) -> bool {
         let (r, c) = (slot / 8, slot % 8);
         !(self.h(r, c) || (c > 0 && self.h(r, c - 1)) || (c < 7 && self.h(r, c + 1)) || self.v(r, c))
     }
 
-    #[inline]
+    #[cfg(test)]
     fn v_fits(&self, slot: usize) -> bool {
         let (r, c) = (slot / 8, slot % 8);
         !(self.v(r, c) || (r > 0 && self.v(r - 1, c)) || (r < 7 && self.v(r + 1, c)) || self.h(r, c))
     }
 
+    /// Slots where a new wall would not overlap or cross an existing one.
+    #[inline]
+    fn fitting_slots(&self) -> (u64, u64) {
+        let (h, v) = (self.hwalls, self.vwalls);
+        const NOT_COL0: u64 = !0x0101_0101_0101_0101;
+        const NOT_COL7: u64 = !0x8080_8080_8080_8080;
+        // Horizontal slot (r,c) is blocked by h(r,c), h(r,c-1), h(r,c+1) and v(r,c).
+        let h_bad = h | ((h << 1) & NOT_COL0) | ((h >> 1) & NOT_COL7) | v;
+        // Vertical slot (r,c) is blocked by v(r,c), v(r-1,c), v(r+1,c) and h(r,c).
+        let v_bad = v | (v << 8) | (v >> 8) | h;
+        (!h_bad, !v_bad)
+    }
+
     /// Bitmasks of legal horizontal and vertical wall slots for the side to move
     /// (ignores whether the player still has walls).
     pub fn legal_wall_masks(&self) -> (u64, u64) {
-        let d0 = self.distance_map(0);
-        let d1 = self.distance_map(1);
-        let (h0, v0) = self.path_danger(0, &d0);
-        let (h1, v1) = self.path_danger(1, &d1);
-        let (hd, vd) = (h0 | h1, v0 | v1);
-        let (mut hm, mut vm) = (0u64, 0u64);
-        for slot in 0..NSLOT {
+        let open = self.open();
+        let d0 = open.distance_map(goal_mask(0));
+        let d1 = open.distance_map(goal_mask(1));
+        self.legal_wall_masks_with(&open, &d0, &d1)
+    }
+
+    /// `legal_wall_masks` given precomputed open edges and both players' distance maps.
+    ///
+    /// A wall is legal if it fits and leaves both players a path. Exact path
+    /// checks are only needed for walls that (a) cut an edge of a shortest path
+    /// of that player and (b) touch existing walls or the board edge in at least
+    /// two points: a wall touching the existing barriers in fewer points cannot
+    /// close a loop, so it cannot cut any region off.
+    pub fn legal_wall_masks_with(&self, open: &Open, d0: &[u8; NSQ], d1: &[u8; NSQ]) -> (u64, u64) {
+        let (hfit, vfit) = self.fitting_slots();
+        let (h0, v0) = self.path_danger(0, d0);
+        let (h1, v1) = self.path_danger(1, d1);
+        let (hmay, vmay) = self.may_close_loop();
+        let mut hm = hfit;
+        let mut vm = vfit;
+        let pawn0 = 1u128 << self.pawn[0];
+        let pawn1 = 1u128 << self.pawn[1];
+        let (g0, g1) = (goal_mask(0), goal_mask(1));
+        let mut check = hfit & hmay & (h0 | h1);
+        while check != 0 {
+            let slot = check.trailing_zeros() as usize;
+            check &= check - 1;
+            let o = open.with_hwall(slot);
             let bit = 1u64 << slot;
-            if self.h_fits(slot) {
-                let ok = if hd & bit == 0 {
-                    true
-                } else {
-                    let mut t = *self;
-                    t.hwalls |= bit;
-                    t.has_path(0) && t.has_path(1)
-                };
-                if ok {
-                    hm |= bit;
-                }
+            if (h0 & bit != 0 && !o.reaches(pawn0, g0)) || (h1 & bit != 0 && !o.reaches(pawn1, g1)) {
+                hm &= !bit;
             }
-            if self.v_fits(slot) {
-                let ok = if vd & bit == 0 {
-                    true
-                } else {
-                    let mut t = *self;
-                    t.vwalls |= bit;
-                    t.has_path(0) && t.has_path(1)
-                };
-                if ok {
-                    vm |= bit;
-                }
+        }
+        let mut check = vfit & vmay & (v0 | v1);
+        while check != 0 {
+            let slot = check.trailing_zeros() as usize;
+            check &= check - 1;
+            let o = open.with_vwall(slot);
+            let bit = 1u64 << slot;
+            if (v0 & bit != 0 && !o.reaches(pawn0, g0)) || (v1 & bit != 0 && !o.reaches(pawn1, g1)) {
+                vm &= !bit;
             }
         }
         (hm, vm)
+    }
+
+    /// Slots whose wall would touch existing walls or the board edge at two or
+    /// more of its three lattice points (its ends and its middle).
+    fn may_close_loop(&self) -> (u64, u64) {
+        // Lattice points are corners (i, j), i, j in 0..=9; index i * 10 + j.
+        let mut occ: u128 = BORDER_POINTS;
+        let mut m = self.hwalls;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            occ |= 0b111u128 << ((s / 8 + 1) * 10 + s % 8);
+        }
+        let mut m = self.vwalls;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let base = (s / 8) * 10 + s % 8 + 1;
+            occ |= (1u128 << base) | (1u128 << (base + 10)) | (1u128 << (base + 20));
+        }
+        // For each slot row, the occupancy of its three lattice points as 8-bit
+        // masks (one bit per column); a slot qualifies if at least two are set.
+        let (mut hmay, mut vmay) = (0u64, 0u64);
+        let line = |i: usize| -> u64 { ((occ >> (i * 10)) & 0x3FF) as u64 };
+        for r in 0..8 {
+            let row = line(r + 1);
+            let (a, m, b) = (row & 0xFF, (row >> 1) & 0xFF, (row >> 2) & 0xFF);
+            hmay |= ((a & m) | (a & b) | (m & b)) << (r * 8);
+            let (x, y, z) = ((line(r) >> 1) & 0xFF, (line(r + 1) >> 1) & 0xFF, (line(r + 2) >> 1) & 0xFF);
+            vmay |= ((x & y) | (x & z) | (y & z)) << (r * 8);
+        }
+        (hmay, vmay)
     }
 
     /// Legal pawn destinations for the side to move, including jumps.
@@ -410,7 +416,9 @@ impl State {
     /// actions (in absolute, unflipped coordinates) since they are needed anyway.
     pub fn encode(&self, out: &mut [f32], legal: &mut Vec<Action>) {
         debug_assert_eq!(out.len(), NUM_PLANES * NSQ);
-        out.fill(0.0);
+        // Planes 4-7 and 11 are written in full below; clear only the sparse ones.
+        out[..4 * NSQ].fill(0.0);
+        out[8 * NSQ..11 * NSQ].fill(0.0);
         legal.clear();
         let me = self.to_move as usize;
         let opp = 1 - me;
@@ -444,13 +452,15 @@ impl State {
         let wo = self.walls_left[opp] as f32 / WALLS_PER_PLAYER as f32;
         out[p(4, 0)..p(5, 0)].fill(wm);
         out[p(5, 0)..p(6, 0)].fill(wo);
-        let dm = self.distance_map(me);
-        let dop = self.distance_map(opp);
+        let open = self.open();
+        let dm = open.distance_map(goal_mask(me));
+        let dop = open.distance_map(goal_mask(opp));
         for s in 0..NSQ {
             let cell = sqr(s);
             out[p(6, cell)] = dist_feature(dm[s]);
             out[p(7, cell)] = dist_feature(dop[s]);
         }
+        out[11 * NSQ..12 * NSQ].fill(1.0);
         if self.winner().is_some() {
             return;
         }
@@ -459,7 +469,8 @@ impl State {
             out[p(10, sqr(a as usize))] = 1.0;
         }
         if self.walls_left[me] > 0 {
-            let (hm, vm) = self.legal_wall_masks();
+            let (d0, d1) = if me == 0 { (&dm, &dop) } else { (&dop, &dm) };
+            let (hm, vm) = self.legal_wall_masks_with(&open, d0, d1);
             for slot in 0..NSLOT {
                 if hm >> slot & 1 != 0 {
                     out[p(8, slot_cell(slot))] = 1.0;
@@ -471,8 +482,6 @@ impl State {
             push_bits(hm, H_OFFSET, legal);
             push_bits(vm, V_OFFSET, legal);
         }
-        // Constant plane so the network can see the board edge through padding.
-        out[p(11, 0)..p(12, 0)].fill(1.0);
     }
 
     // ------------------------------------------------------------------
@@ -589,6 +598,164 @@ impl State {
 
 pub const NUM_PLANES: usize = 12;
 
+// ---------------------------------------------------------------------------
+// Bitboards: one bit per square (bit r * 9 + c) in a u128.
+// ---------------------------------------------------------------------------
+
+pub const ALL_SQUARES: u128 = (1u128 << 81) - 1;
+const fn row_mask(r: usize) -> u128 {
+    0x1FFu128 << (r * 9)
+}
+const fn col_mask(c: usize) -> u128 {
+    let mut m = 0u128;
+    let mut r = 0;
+    while r < 9 {
+        m |= 1u128 << (r * 9 + c);
+        r += 1;
+    }
+    m
+}
+const ROW0: u128 = row_mask(0);
+const ROW8: u128 = row_mask(8);
+const COL0: u128 = col_mask(0);
+const COL8: u128 = col_mask(8);
+
+/// Lattice corner points on the board edge (i or j equal to 0 or 9), index i * 10 + j.
+const BORDER_POINTS: u128 = {
+    let mut m = 0u128;
+    let mut k = 0;
+    while k < 10 {
+        m |= 1u128 << k; // i = 0
+        m |= 1u128 << (90 + k); // i = 9
+        m |= 1u128 << (k * 10); // j = 0
+        m |= 1u128 << (k * 10 + 9); // j = 9
+        k += 1;
+    }
+    m
+};
+
+#[inline]
+pub fn goal_mask(player: usize) -> u128 {
+    if player == 0 {
+        ROW8
+    } else {
+        ROW0
+    }
+}
+
+/// For each direction, the squares from which a step in that direction is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Open {
+    pub up: u128,
+    pub down: u128,
+    pub right: u128,
+    pub left: u128,
+}
+
+impl Open {
+    pub fn from_walls(hwalls: u64, vwalls: u64) -> Open {
+        // Squares whose upward edge is blocked, and whose rightward edge is blocked.
+        let mut up_b = 0u128;
+        let mut m = hwalls;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            up_b |= 0b11u128 << ((s / 8) * 9 + s % 8);
+        }
+        let mut right_b = 0u128;
+        let mut m = vwalls;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let sq = (s / 8) * 9 + s % 8;
+            right_b |= (1u128 << sq) | (1u128 << (sq + 9));
+        }
+        Open {
+            up: ALL_SQUARES & !ROW8 & !up_b,
+            down: ALL_SQUARES & !ROW0 & !(up_b << 9),
+            right: ALL_SQUARES & !COL8 & !right_b,
+            left: ALL_SQUARES & !COL0 & !(right_b << 1),
+        }
+    }
+
+    /// Open edges after adding a horizontal wall at `slot`.
+    #[inline]
+    pub fn with_hwall(&self, slot: usize) -> Open {
+        let b = 0b11u128 << ((slot / 8) * 9 + slot % 8);
+        Open { up: self.up & !b, down: self.down & !(b << 9), ..*self }
+    }
+
+    /// Open edges after adding a vertical wall at `slot`.
+    #[inline]
+    pub fn with_vwall(&self, slot: usize) -> Open {
+        let sq = (slot / 8) * 9 + slot % 8;
+        let b = (1u128 << sq) | (1u128 << (sq + 9));
+        Open { right: self.right & !b, left: self.left & !(b << 1), ..*self }
+    }
+
+    /// Squares one step away from `s` (in any open direction).
+    #[inline]
+    pub fn expand(&self, s: u128) -> u128 {
+        ((s & self.up) << 9) | ((s & self.down) >> 9) | ((s & self.right) << 1) | ((s & self.left) >> 1)
+    }
+
+    /// Can any square of `from` reach `goal`?
+    #[inline]
+    pub fn reaches(&self, from: u128, goal: u128) -> bool {
+        let mut seen = from;
+        let mut frontier = from;
+        loop {
+            if seen & goal != 0 {
+                return true;
+            }
+            frontier = self.expand(frontier) & !seen;
+            if frontier == 0 {
+                return false;
+            }
+            seen |= frontier;
+        }
+    }
+
+    /// Steps from `from` to the nearest square of `goal` (UNREACHABLE if none).
+    #[inline]
+    pub fn distance(&self, from: u128, goal: u128) -> u8 {
+        let mut seen = from;
+        let mut frontier = from;
+        let mut d = 0u8;
+        loop {
+            if frontier & goal != 0 {
+                return d;
+            }
+            frontier = self.expand(frontier) & !seen;
+            if frontier == 0 {
+                return UNREACHABLE;
+            }
+            seen |= frontier;
+            d += 1;
+        }
+    }
+
+    /// Distance from every square to the nearest square of `goal`.
+    pub fn distance_map(&self, goal: u128) -> [u8; NSQ] {
+        let mut dist = [UNREACHABLE; NSQ];
+        let mut seen = goal;
+        let mut frontier = goal;
+        let mut d = 0u8;
+        while frontier != 0 {
+            let mut f = frontier;
+            while f != 0 {
+                let b = f.trailing_zeros() as usize;
+                f &= f - 1;
+                dist[b] = d;
+            }
+            frontier = self.expand(frontier) & !seen;
+            seen |= frontier;
+            d += 1;
+        }
+        dist
+    }
+}
+
 #[inline]
 fn dist_feature(d: u8) -> f32 {
     if d == UNREACHABLE {
@@ -654,6 +821,68 @@ pub fn parse_action(s: &str, glendenning: bool) -> Result<Action, String> {
             }
         }
         _ => Err(format!("bad move '{s}'")),
+    }
+}
+
+/// The original, straightforward implementations, kept to check that the
+/// optimised versions return exactly the same results.
+#[cfg(test)]
+pub(crate) mod reference {
+    use super::*;
+
+    pub fn distance_map(st: &State, player: usize) -> [u8; NSQ] {
+        let mut dist = [UNREACHABLE; NSQ];
+        let mut queue = [0u8; NSQ];
+        let (mut head, mut tail) = (0usize, 0usize);
+        let row = State::goal_row(player);
+        for c in 0..9 {
+            let s = (row * 9 + c) as u8;
+            dist[s as usize] = 0;
+            queue[tail] = s;
+            tail += 1;
+        }
+        while head < tail {
+            let s = queue[head];
+            head += 1;
+            let d = dist[s as usize] + 1;
+            for dir in 0..4 {
+                if let Some(n) = st.step(s, dir) {
+                    if dist[n as usize] == UNREACHABLE {
+                        dist[n as usize] = d;
+                        queue[tail] = n;
+                        tail += 1;
+                    }
+                }
+            }
+        }
+        dist
+    }
+
+    pub fn distance(st: &State, player: usize) -> u8 {
+        distance_map(st, player)[st.pawn[player] as usize]
+    }
+
+    /// Brute force: every fitting wall, full path check for both players.
+    pub fn legal_wall_masks(st: &State) -> (u64, u64) {
+        let (mut hm, mut vm) = (0u64, 0u64);
+        for slot in 0..NSLOT {
+            let bit = 1u64 << slot;
+            if st.h_fits(slot) {
+                let mut t = *st;
+                t.hwalls |= bit;
+                if distance(&t, 0) != UNREACHABLE && distance(&t, 1) != UNREACHABLE {
+                    hm |= bit;
+                }
+            }
+            if st.v_fits(slot) {
+                let mut t = *st;
+                t.vwalls |= bit;
+                if distance(&t, 0) != UNREACHABLE && distance(&t, 1) != UNREACHABLE {
+                    vm |= bit;
+                }
+            }
+        }
+        (hm, vm)
     }
 }
 
@@ -785,6 +1014,115 @@ mod tests {
                 st.apply(a);
             }
         }
+    }
+
+    /// Random positions from every phase, including wall-heavy mazes.
+    fn random_positions(games: usize, wall_prob: f32, seed: u64) -> Vec<State> {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
+        let mut out = Vec::new();
+        for _ in 0..games {
+            let mut st = State::new();
+            while st.winner().is_none() && st.ply < 150 {
+                out.push(st);
+                let legal = reference_legal(&st);
+                if legal.is_empty() {
+                    break;
+                }
+                let walls: Vec<Action> = legal.iter().copied().filter(|&a| a >= H_OFFSET).collect();
+                let pawns: Vec<Action> = legal.iter().copied().filter(|&a| a < H_OFFSET).collect();
+                let a = if !walls.is_empty() && (pawns.is_empty() || rng.gen::<f32>() < wall_prob) {
+                    walls[rng.gen_range(0..walls.len())]
+                } else {
+                    pawns[rng.gen_range(0..pawns.len())]
+                };
+                st.apply(a);
+            }
+        }
+        out
+    }
+
+    fn reference_legal(st: &State) -> Vec<Action> {
+        let mut v = Vec::new();
+        if st.winner().is_some() {
+            return v;
+        }
+        st.pawn_moves(&mut v);
+        if st.walls_left[st.to_move as usize] > 0 {
+            let (hm, vm) = reference::legal_wall_masks(st);
+            push_bits(hm, H_OFFSET, &mut v);
+            push_bits(vm, V_OFFSET, &mut v);
+        }
+        v
+    }
+
+    #[test]
+    fn encode_overwrites_every_value() {
+        for st in random_positions(60, 0.5, 41) {
+            let mut clean = vec![0.0f32; NUM_PLANES * NSQ];
+            let mut dirty = vec![f32::NAN; NUM_PLANES * NSQ];
+            let mut l = Vec::new();
+            st.encode(&mut clean, &mut l);
+            st.encode(&mut dirty, &mut l);
+            assert_eq!(clean, dirty);
+        }
+    }
+
+    #[test]
+    fn may_close_loop_matches_point_counting() {
+        for st in random_positions(150, 0.7, 31) {
+            let mut occ: u128 = BORDER_POINTS;
+            for s in 0..NSLOT {
+                if st.hwalls >> s & 1 != 0 {
+                    occ |= 0b111u128 << ((s / 8 + 1) * 10 + s % 8);
+                }
+                if st.vwalls >> s & 1 != 0 {
+                    let base = (s / 8) * 10 + s % 8 + 1;
+                    occ |= (1u128 << base) | (1u128 << (base + 10)) | (1u128 << (base + 20));
+                }
+            }
+            let (hmay, vmay) = st.may_close_loop();
+            for slot in 0..NSLOT {
+                let (r, c) = (slot / 8, slot % 8);
+                let hp = (r + 1) * 10 + c;
+                let hc = (occ >> hp & 1) + (occ >> (hp + 1) & 1) + (occ >> (hp + 2) & 1);
+                assert_eq!(hmay >> slot & 1 != 0, hc >= 2);
+                let vp = r * 10 + c + 1;
+                let vc = (occ >> vp & 1) + (occ >> (vp + 10) & 1) + (occ >> (vp + 20) & 1);
+                assert_eq!(vmay >> slot & 1 != 0, vc >= 2);
+            }
+        }
+    }
+
+    #[test]
+    fn optimised_paths_and_walls_match_reference() {
+        let mut positions = random_positions(400, 0.5, 21);
+        positions.extend(random_positions(400, 0.9, 22)); // mazes: walls first
+        positions.extend(random_positions(200, 0.2, 23));
+        assert!(positions.len() > 20_000, "{}", positions.len());
+        let mut checked_walls = 0usize;
+        for st in &positions {
+            for p in 0..2 {
+                assert_eq!(st.distance_map(p), reference::distance_map(st, p), "{}", st.pretty());
+                assert_eq!(st.distance(p), reference::distance(st, p), "{}", st.pretty());
+            }
+            let fast = st.legal_wall_masks();
+            let slow = reference::legal_wall_masks(st);
+            assert_eq!(fast, slow, "wall masks differ\n{}", st.pretty());
+            checked_walls += (slow.0.count_ones() + slow.1.count_ones()) as usize;
+            let (hf, vf) = st.fitting_slots();
+            for slot in 0..NSLOT {
+                assert_eq!(hf >> slot & 1 != 0, st.h_fits(slot));
+                assert_eq!(vf >> slot & 1 != 0, st.v_fits(slot));
+            }
+            assert_eq!(st.legal_vec(), reference_legal(st));
+            // encode() returns the same legal list as legal_actions().
+            let mut buf = vec![0.0; NUM_PLANES * NSQ];
+            let mut legal = Vec::new();
+            st.encode(&mut buf, &mut legal);
+            assert_eq!(legal, st.legal_vec());
+        }
+        assert!(checked_walls > 0);
     }
 
     #[test]
