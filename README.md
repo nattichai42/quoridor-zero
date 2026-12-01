@@ -268,6 +268,23 @@ named after the square at its lower-left plus `h`/`v`: `e3h` blocks e3↔e4 and
 f3↔f4; `e3v` blocks e3↔f3 and e4↔f4. Glendenning notation is the same with
 the rank one higher (`e4h`).
 
+### Deep analysis on your own GPU
+
+`qzero-engine` uses the GPU when there is one (NVIDIA CUDA or Apple Silicon's MPS):
+
+* it times the available precisions at start-up (`Choosing inference mode on mps:`) and keeps
+  the fastest that matches full precision (`--infer-mode` to force one);
+* the number of positions per network call grows with the search tree, up to 512
+  (`--batch` to change): small batches keep short searches accurate, large ones keep the GPU busy
+  in long analysis. Measured: no loss of strength at equal visits (16–14 vs. batches of 8);
+* the next batch is prepared while the GPU evaluates the current one.
+
+The website can use it: choose **Engine: qzero-engine on this computer**. Allowed by default for
+pages on this computer and `https://nattichai42.github.io` (`--allow-origin` adds others). Some
+browsers ask before a website may talk to a program on your computer (Chrome: "access other apps and
+services on this device"), and Safari may refuse; the board served by the engine itself,
+http://127.0.0.1:8765, always works.
+
 ## Website: the engine in your browser
 
 The same board runs as a static website with the whole engine inside the browser tab: tree search

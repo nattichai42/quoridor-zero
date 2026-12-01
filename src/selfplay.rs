@@ -344,14 +344,25 @@ impl SelfPlay {
 pub struct Searcher {
     pub tree: Tree,
     pub cfg: SearchConfig,
+    /// Leaves handed out and not yet evaluated, oldest first.
     pending: Vec<Pending>,
+    /// Sizes of the outstanding batches, oldest first: several batches may be in
+    /// flight (the next one is prepared while the network evaluates the previous).
+    batches: std::collections::VecDeque<usize>,
     rng: SmallRng,
     max_bytes: usize,
 }
 
 impl Searcher {
     pub fn new(cfg: SearchConfig, seed: u64) -> Self {
-        Searcher { tree: Tree::new(State::new()), cfg, pending: Vec::new(), rng: SmallRng::seed_from_u64(seed), max_bytes: 0 }
+        Searcher {
+            tree: Tree::new(State::new()),
+            cfg,
+            pending: Vec::new(),
+            batches: std::collections::VecDeque::new(),
+            rng: SmallRng::seed_from_u64(seed),
+            max_bytes: 0,
+        }
     }
 
     /// Search from `st`. If `st` is the current root or a position up to two
@@ -366,6 +377,7 @@ impl Searcher {
         for p in std::mem::take(&mut self.pending) {
             self.tree.cancel(p.node, &p.path);
         }
+        self.batches.clear();
         if reuse {
             if let Some(path) = self.tree.find_path(&st, 2) {
                 if path.iter().all(|&a| self.tree.reroot(a)) {
@@ -395,14 +407,17 @@ impl Searcher {
     }
 
     /// Collect up to `max_leaves` leaves. Returns their input planes.
+    /// Hand out a new batch of up to `max_leaves` leaves (input planes, in order).
+    /// Earlier batches may still be awaiting `apply`; results must be applied in
+    /// the order the batches were prepared. Virtual loss keeps batches apart.
     pub fn prepare(&mut self, max_leaves: usize) -> Vec<f32> {
-        assert!(self.pending.is_empty(), "apply() must be called after prepare()");
         let mut feat = Vec::new();
         if self.tree.root().state.winner().is_some() || self.is_full() {
             return feat;
         }
+        let first = self.pending.len();
         let mut attempts = 0;
-        while self.pending.len() < max_leaves && attempts < max_leaves * 4 + 8 {
+        while self.pending.len() - first < max_leaves && attempts < max_leaves * 4 + 8 {
             attempts += 1;
             match self.tree.select(&self.cfg) {
                 Selection::Eval { node, path } => {
@@ -419,21 +434,30 @@ impl Searcher {
                         break;
                     }
                     // With few visits collisions are common; stop early.
-                    if self.pending.len() * 2 >= max_leaves || attempts > max_leaves {
+                    if (self.pending.len() - first) * 2 >= max_leaves || attempts > max_leaves {
                         break;
                     }
                 }
             }
         }
+        let n = self.pending.len() - first;
+        if n > 0 {
+            self.batches.push_back(n);
+        }
         feat
     }
 
+    /// Feed back network outputs for the oldest outstanding batch.
     pub fn apply(&mut self, logits: &[f32], values: &[f32]) -> Result<(), String> {
-        let n = self.pending.len();
+        let n = match self.batches.front() {
+            Some(&n) => n,
+            None => return Err("no batch is awaiting evaluation".into()),
+        };
         if values.len() != n || logits.len() != n * NUM_ACTIONS {
             return Err(format!("expected {n} evaluations, got {}", values.len()));
         }
-        for (k, p) in self.pending.drain(..).enumerate() {
+        self.batches.pop_front();
+        for (k, p) in self.pending.drain(..n).enumerate() {
             self.tree.expand(
                 p.node,
                 &p.path,
@@ -447,8 +471,14 @@ impl Searcher {
         Ok(())
     }
 
+    /// Leaves awaiting evaluation (over all outstanding batches).
     pub fn pending(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Batches awaiting evaluation.
+    pub fn batches_in_flight(&self) -> usize {
+        self.batches.len()
     }
 }
 
@@ -485,6 +515,39 @@ mod tests {
         other.pawn[0] = game::parse_square("a3").unwrap();
         assert_eq!(s.set_position(other), 0);
         assert_eq!(s.set_position_reuse(State::new(), false), 0);
+    }
+
+    #[test]
+    fn two_batches_in_flight() {
+        let mut s = Searcher::new(SearchConfig::default(), 3);
+        s.set_position(State::new());
+        // Expand the root first.
+        let f = s.prepare(1);
+        s.apply(&vec![0.0; NUM_ACTIONS], &vec![0.0; f.len() / FEAT_LEN]).unwrap();
+        for _ in 0..200 {
+            let a = s.prepare(16);
+            let b = s.prepare(16);
+            let (na, nb) = (a.len() / FEAT_LEN, b.len() / FEAT_LEN);
+            assert_eq!(s.batches_in_flight(), (na > 0) as usize + (nb > 0) as usize);
+            if na > 0 {
+                s.apply(&vec![0.0; na * NUM_ACTIONS], &vec![0.1; na]).unwrap();
+            }
+            if nb > 0 {
+                // Wrong size for the next batch is rejected.
+                if nb > 1 {
+                    assert!(s.apply(&vec![0.0; NUM_ACTIONS], &[0.0]).is_err());
+                }
+                s.apply(&vec![0.0; nb * NUM_ACTIONS], &vec![-0.1; nb]).unwrap();
+            }
+            assert_eq!(s.pending(), 0);
+        }
+        assert!(s.apply(&[], &[]).is_err());
+        assert!(s.tree.nodes.iter().all(|n| n.vl == 0));
+        // A new position cancels everything outstanding.
+        s.prepare(8);
+        s.set_position(State::new().applied(4 + 9));
+        assert_eq!((s.pending(), s.batches_in_flight()), (0, 0));
+        assert!(s.tree.nodes.iter().all(|n| n.vl == 0));
     }
 
     #[test]

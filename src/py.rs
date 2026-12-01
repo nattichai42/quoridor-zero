@@ -324,9 +324,6 @@ impl PySearcher {
     }
 
     fn prepare<'py>(&mut self, py: Python<'py>, max_leaves: usize) -> PyResult<Bound<'py, PyAny>> {
-        if self.inner.pending() > 0 {
-            return Err(PyRuntimeError::new_err("apply() must be called after prepare()"));
-        }
         let inner = &mut self.inner;
         let v = py.allow_threads(|| inner.prepare(max_leaves.max(1)));
         planes(py, v)
@@ -342,6 +339,18 @@ impl PySearcher {
     #[getter]
     fn visits(&self) -> u32 {
         self.inner.tree.root_visits()
+    }
+
+    /// Leaves handed out by prepare() and not yet applied.
+    #[getter]
+    fn pending(&self) -> usize {
+        self.inner.pending()
+    }
+
+    /// Batches prepared but not yet applied (results must be applied oldest first).
+    #[getter]
+    fn batches_in_flight(&self) -> usize {
+        self.inner.batches_in_flight()
     }
 
     /// Search value of the root for the side to move, in [-1, 1].

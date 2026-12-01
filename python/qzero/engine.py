@@ -47,7 +47,7 @@ class EngineSession:
         evaluator,
         send: Callable[[str], None],
         visits: int = 800,
-        batch: int = 64,
+        batch: Optional[int] = None,
         multipv: int = 5,
         glendenning: bool = False,
         ponder_visit_limit: int = 1_000_000,

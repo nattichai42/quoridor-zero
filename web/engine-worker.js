@@ -137,7 +137,9 @@ async function setup() {
     }
   }
   if (!session) throw lastError || new Error("could not load the network");
-  if (!opts.batch) opts.batch = backend === "webgpu" ? 32 : 8;
+  // Largest batch per network call: GPUs need big batches to be efficient; on the
+  // CPU larger batches gain little. The batch grows with the tree up to this size.
+  if (!opts.batch) opts.batch = backend === "webgpu" ? 512 : 16;
 }
 const ready = setup().catch((e) => {
   log("Warning", "engine failed to start: " + (e && e.message ? e.message : e));
@@ -173,35 +175,72 @@ function report(t0, startVisits) {
   });
 }
 
+// Leaves per network call: about 2*sqrt(visits in the tree), so each leaf in a batch
+// is still chosen with good information, up to opts.batch and the visit budget.
+function batchSize(target, remaining) {
+  const byTarget = Math.floor(Math.sqrt(target) * 2);
+  const byTree = Math.max(8, Math.floor(Math.sqrt(Math.max(engine.visits(), 1)) * 2));
+  return Math.max(1, Math.min(opts.batch, byTarget, byTree, remaining));
+}
+
 async function search(target, reportBest, ctx) {
   const startVisits = engine.start_search(); // keeps the explored part of the previous tree
   const t0 = performance.now();
   let lastInfo = t0;
   let lastYield = t0;
   let stalls = 0;
-  while (!ctx.stopped && engine.visits() < target) {
-    const remaining = target - engine.visits();
-    const bs = Math.max(1, Math.min(opts.batch, Math.floor(Math.sqrt(target) * 2), remaining));
-    if (engine.is_full()) {
-      log("Info", `search stopped at ${engine.visits()} visits: memory limit (${Math.round(engine.memory_mb())} MB)`);
-      break;
-    }
-    const planes = engine.prepare(bs);
+  // onnxruntime-web runs one evaluation at a time, so the overlap is: while the
+  // network evaluates batch k, the search prepares batch k+1 (virtual loss keeps
+  // them apart); batch k+1 starts as soon as batch k's results are applied.
+  let running = null; // { promise } of the batch being evaluated
+  let ready = null; // prepared batch waiting to be evaluated
+  const prepareBatch = () => {
+    const remaining = target - engine.visits() - engine.pending();
+    if (remaining <= 0 || engine.is_full()) return null;
+    const planes = engine.prepare(batchSize(target, remaining));
     const n = planes.length / (numPlanes * 81);
-    if (n === 0) {
-      if (++stalls > 3) break; // nothing left to search
-      continue;
-    }
-    const out = await session.run({ planes: new ort.Tensor("float32", planes, [n, numPlanes, 9, 9]) });
+    return n > 0 ? { planes, n } : null;
+  };
+  const start = (b) => session.run({ planes: new ort.Tensor("float32", b.planes, [b.n, numPlanes, 9, 9]) });
+  const finish = async () => {
+    const out = await running;
+    running = null;
     engine.apply(out.logits.data, out.value.data);
-    const now = performance.now();
-    if (now - lastInfo > 300) {
-      report(t0, startVisits);
-      lastInfo = now;
+  };
+  try {
+    while (!ctx.stopped && engine.visits() < target) {
+      if (engine.is_full() && !running && !ready) {
+        log("Info", `search stopped at ${engine.visits()} visits: memory limit (${Math.round(engine.memory_mb())} MB)`);
+        break;
+      }
+      if (!running) {
+        const b = ready || prepareBatch();
+        ready = null;
+        if (!b) {
+          if (++stalls > 3) break; // nothing left to search
+          continue;
+        }
+        running = start(b);
+      }
+      if (!ready) ready = prepareBatch(); // overlaps with the evaluation in progress
+      await finish();
+      const now = performance.now();
+      if (now - lastInfo > 300) {
+        report(t0, startVisits);
+        lastInfo = now;
+      }
+      if (now - lastYield > 15) {
+        await yieldToEvents();
+        lastYield = performance.now();
+      }
     }
-    if (now - lastYield > 15) {
-      await yieldToEvents();
-      lastYield = performance.now();
+  } finally {
+    // Evaluate whatever was handed out so the tree stays consistent.
+    if (running) await finish();
+    if (ready) {
+      running = start(ready);
+      ready = null;
+      await finish();
     }
   }
   report(t0, startVisits);

@@ -18,6 +18,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; }
   main { display: flex; flex-wrap: wrap; gap: 20px; padding: 20px 16px; justify-content: center; align-items: flex-start; }
   .boardwrap { display: flex; gap: 10px; align-items: stretch; max-width: 100%; }
@@ -61,6 +62,10 @@
   <aside>
     <h1>QZero analysis <span class="status"><span class="dot" id="dot"></span><span id="conn">connecting…</span></span></h1>
     <div class="banner" id="banner">Player 1 to move</div>
+    <div class="row" id="engineRow" hidden>
+      <label class="muted" title="Run the engine in this browser, or use qzero-engine running on this computer (its GPU)">Engine
+        <select id="engineSel"><option value="browser">in this browser</option><option value="local">qzero-engine on this computer</option></select></label>
+    </div>
     <div class="row">
       <button id="analyze">Analyze</button>
       <button id="enginemove">Engine move</button>
@@ -161,7 +166,10 @@ function current() {
 // Two ways to reach the engine, same protocol:
 //  * the static website ships engine-worker.js: search + network run in this browser tab;
 //  * served by `qzero-engine`: a WebSocket to the Python server.
-let ws = null, worker = null;
+let ws = null, worker = null, wsRetry = null;
+let siteMode = false; // page ships the in-browser engine (the website)
+let visitsTouched = false;
+$("visits").addEventListener("input", () => { visitsTouched = true; });
 function send(line) {
   if (worker) worker.postMessage(line);
   else if (ws && ws.readyState === 1) ws.send(line);
@@ -180,19 +188,33 @@ function setLimits(mode, def) {
 }
 function sendLimit() { send("setoption name ponderlimit value " + $("plimit").value); }
 function setStatus(on, text) { $("dot").classList.toggle("on", on); $("conn").textContent = text; }
-function connectWs() {
-  if (!$("plimit").options.length) setLimits("server", 1000000);
-  const url = (location.protocol === "https:" ? "wss://" : "ws://") + (location.host || "127.0.0.1:8765") + "/";
+function stopTransport() {
+  if (worker) { worker.terminate(); worker = null; }
+  if (ws) { ws.onclose = null; ws.onerror = null; ws.close(); ws = null; }
+  if (wsRetry) { clearTimeout(wsRetry); wsRetry = null; }
+}
+// Local engine address: ?engine=ws://host:port overrides the default.
+const params = new URLSearchParams(location.search);
+const LOCAL_ENGINE = params.get("engine") || "ws://127.0.0.1:8765/";
+function connectWs(url, local) {
+  if (!$("plimit").options.length || local) setLimits("server", 1000000);
   ws = new WebSocket(url);
-  ws.onopen = () => { setStatus(true, "engine connected"); send("setoption name notation value official"); sendLimit(); sync(); };
-  ws.onclose = () => { setStatus(false, "disconnected — retrying"); setTimeout(connectWs, 1500); };
+  ws.onopen = () => {
+    setStatus(true, local ? "engine on this computer (qzero-engine)" : "engine connected");
+    if (!visitsTouched) $("visits").value = 800;
+    send("setoption name notation value official"); sendLimit(); sync();
+  };
+  ws.onclose = () => {
+    setStatus(false, local
+      ? "no engine at " + url.replace(/\/$/, "") + " — start qzero-engine --model <file>, or open http://127.0.0.1:8765 (retrying…)"
+      : "disconnected — retrying");
+    wsRetry = setTimeout(() => connectWs(url, local), local ? 3000 : 1500);
+  };
   ws.onmessage = (e) => String(e.data).split("\n").forEach(onLine);
 }
 function startWorker() {
   setStatus(false, "loading engine…");
   setLimits("browser", 100000);
-  let visitsTouched = false;
-  $("visits").addEventListener("input", () => { visitsTouched = true; });
   // Query parameters (e.g. ?backend=wasm&model=int8) are passed on for testing.
   worker = new Worker("engine-worker.js" + location.search, { type: "module" });
   worker.onerror = (e) => setStatus(false, "engine failed to load: " + (e.message || "see console"));
@@ -213,12 +235,23 @@ function startWorker() {
     onLine(line);
   };
 }
+function savedEngine() { try { return localStorage.getItem("qz-engine"); } catch (e) { return null; } }
+function useEngine(which) {
+  stopTransport();
+  engineThinking = false;
+  try { localStorage.setItem("qz-engine", which); } catch (e) { /* private mode */ }
+  if (which === "local") connectWs(LOCAL_ENGINE, true); else startWorker();
+}
 async function connect() {
-  let hasWorker = false;
   if (location.protocol !== "file:") {
-    try { hasWorker = (await fetch("engine-worker.js", { method: "HEAD", cache: "no-store" })).ok; } catch (e) { /* no worker */ }
+    try { siteMode = (await fetch("engine-worker.js", { method: "HEAD", cache: "no-store" })).ok; } catch (e) { /* no worker */ }
   }
-  if (hasWorker) startWorker(); else connectWs();
+  if (!siteMode) { connectWs((location.protocol === "https:" ? "wss://" : "ws://") + (location.host || "127.0.0.1:8765") + "/", false); return; }
+  $("engineRow").hidden = false;
+  const which = params.get("engine") ? "local" : (savedEngine() || "browser");
+  $("engineSel").value = which;
+  $("engineSel").onchange = () => useEngine($("engineSel").value);
+  useEngine(which);
 }
 function onLine(line) {
   if (line.startsWith("log ")) { console.log(line); return; }

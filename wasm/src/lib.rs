@@ -106,9 +106,15 @@ impl Engine {
         self.searcher.prepare(max_leaves.max(1))
     }
 
-    /// Feed back policy logits (count * 209) and values (count) for the last batch.
+    /// Feed back policy logits (count * 209) and values (count) for the oldest
+    /// outstanding batch (several batches may be prepared before applying).
     pub fn apply(&mut self, logits: &[f32], values: &[f32]) -> Result<(), JsValue> {
         self.searcher.apply(logits, values).map_err(err)
+    }
+
+    /// Leaves handed out by prepare() and not yet applied (all batches).
+    pub fn pending(&self) -> usize {
+        self.searcher.pending()
     }
 
     pub fn visits(&self) -> u32 {
