@@ -32,6 +32,10 @@ pub struct SelfPlayConfig {
     pub max_plies: u16,
     pub adjudicate: bool,
     pub leaves_per_game: usize,
+    /// KataGo forced playouts in full (noisy) searches; 0 = off.
+    pub forced_playouts_k: f32,
+    /// KataGo policy target pruning: remove forced visits from the training target.
+    pub prune_policy: bool,
     pub seed: u64,
 }
 
@@ -47,6 +51,8 @@ impl Default for SelfPlayConfig {
             max_plies: 200,
             adjudicate: true,
             leaves_per_game: 1,
+            forced_playouts_k: 2.0,
+            prune_policy: true,
             seed: 0,
         }
     }
@@ -192,10 +198,13 @@ impl Slot {
         let total: u32 = children.iter().map(|c| c.visits).sum();
         let flip = self.state.to_move == 1;
         if self.full && total > 0 {
+            let k = if cfg.prune_policy { cfg.forced_playouts_k } else { 0.0 };
+            let target = pruned_policy_visits(&children, cfg.search.cpuct, k);
+            let sum: f32 = target.iter().sum();
             let mut policy = vec![0.0f32; NUM_ACTIONS];
-            for c in &children {
+            for (c, &w) in children.iter().zip(&target) {
                 let a = if flip { flip_action(c.action) } else { c.action };
-                policy[a as usize] = c.visits as f32 / total as f32;
+                policy[a as usize] = w / sum;
             }
             let mut features = vec![0.0f32; FEAT_LEN];
             let mut legal = Vec::new();
@@ -288,8 +297,10 @@ impl SelfPlay {
     pub fn new(num_games: usize, cfg: SelfPlayConfig) -> Self {
         let mut noisy = cfg.search.clone();
         noisy.add_noise = true;
+        noisy.forced_playouts_k = cfg.forced_playouts_k;
         let mut plain = cfg.search.clone();
         plain.add_noise = false;
+        plain.forced_playouts_k = 0.0;
         let slots = (0..num_games)
             .map(|i| Slot::new(cfg.seed.wrapping_mul(1_000_003).wrapping_add(i as u64 * 7919 + 1)))
             .collect();

@@ -11,7 +11,7 @@ use pyo3::types::{PyDict, PyList};
 use rand::SeedableRng;
 
 /// Version of the interface between this compiled module and the Python package.
-pub const CORE_API: u32 = 4;
+pub const CORE_API: u32 = 5;
 
 fn verr<E: std::fmt::Display>(e: E) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -204,7 +204,8 @@ impl PySelfPlay {
         num_games, full_visits = 400, fast_visits = 80, full_prob = 0.25, temp_plies = 8,
         temperature = 1.0, max_plies = 200, adjudicate = true, leaves_per_game = 1, cpuct = 1.8,
         fpu_reduction = 0.25, fpu_reduction_root = 0.0, policy_temp = 1.0,
-        dirichlet_alpha_total = 10.0, dirichlet_frac = 0.25, seed = 0
+        dirichlet_alpha_total = 10.0, dirichlet_frac = 0.25, forced_playouts_k = 2.0,
+        prune_policy = true, seed = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -223,6 +224,8 @@ impl PySelfPlay {
         policy_temp: f32,
         dirichlet_alpha_total: f32,
         dirichlet_frac: f32,
+        forced_playouts_k: f32,
+        prune_policy: bool,
         seed: u64,
     ) -> PyResult<Self> {
         if num_games == 0 || leaves_per_game == 0 {
@@ -241,6 +244,8 @@ impl PySelfPlay {
             max_plies,
             adjudicate,
             leaves_per_game,
+            forced_playouts_k,
+            prune_policy,
             seed,
         };
         Ok(PySelfPlay { inner: SelfPlay::new(num_games, cfg) })

@@ -230,6 +230,14 @@ use a ~16× larger network (3.1M parameters; `large` is 10.4M) and ~4× more vis
 * **Value target blending**: the value target is `0.75 × game result + 0.25 ×
   root search value` (`--q-weight`), which reduces noise early on.
 * **Mirror augmentation**: half of each batch is mirrored left-right.
+* **Forced playouts and policy target pruning** (KataGo; `--forced-playouts-k 2`,
+  `--no-prune-policy`): in full self-play searches, every root move the search has tried gets
+  at least √(2 × prior × visits) visits, so moves the network underrates (often walls) are
+  checked properly. Before the visit counts become the policy target, those extra visits are
+  removed again wherever the search would not have spent them by itself, and moves left with
+  a single visit are dropped. The network keeps learning its real preferences, while the
+  exploration finds the moves it is missing. The "target entropy" in the training log drops
+  when this is switched on: the targets are sharper, not the play.
 * **Game length and margin predictions** (KataGo-style auxiliary targets, `--aux-weight 0.15`):
   the network also learns how many plies the game lasts from each position and the final margin
   (how far the loser still was from its goal; positive when the side to move goes on to win).

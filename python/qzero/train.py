@@ -85,6 +85,8 @@ DEFAULTS = dict(
     seed=0,
     compile=False,
     aux_weight=0.15,  # game length + margin predictions (0 = off)
+    forced_playouts_k=2.0,  # KataGo forced playouts in full searches (0 = off)
+    prune_policy=True,  # KataGo policy target pruning
     bootstrap_games=1000,
     bootstrap_epochs=2.0,
     adjudicate=True,
@@ -439,7 +441,8 @@ def main(argv=None) -> None:
         ("window", int), ("lr", float), ("weight_decay", float), ("sample_reuse", float),
         ("temp_plies", int), ("temperature", float), ("max_plies", int), ("cpuct", float),
         ("dirichlet_alpha_total", float), ("dirichlet_frac", float), ("leaves_per_game", int),
-        ("value_weight", float), ("q_weight", float), ("aux_weight", float), ("eval_every", int), ("eval_games", int),
+        ("value_weight", float), ("q_weight", float), ("aux_weight", float),
+        ("forced_playouts_k", float), ("eval_every", int), ("eval_games", int),
         ("eval_visits", int), ("eval_opponent", str), ("snapshot_every", int), ("device", str), ("seed", int),
         ("bootstrap_games", int), ("bootstrap_epochs", float), ("gpus", str),
         ("infer_mode", str),
@@ -455,6 +458,8 @@ def main(argv=None) -> None:
                     help="delete self-play files that have left the replay window (saves disk)")
     ap.add_argument("--pipeline", dest="pipeline", action=argparse.BooleanOptionalAction, default=None,
                     help="overlap tree search and network evaluation with two game groups (default: on for CUDA)")
+    ap.add_argument("--no-prune-policy", dest="prune_policy", action="store_false", default=None,
+                    help="train on raw visit counts instead of removing forced playouts from the policy target")
     ap.add_argument("--no-adjudicate", dest="adjudicate", action="store_false", default=None,
                     help="score games that hit --max-plies as draws instead of giving them to the race leader")
     ap.add_argument("--publish-repo", dest="publish_repo", default=None,
@@ -603,6 +608,8 @@ def main(argv=None) -> None:
                     cpuct=cfg["cpuct"],
                     dirichlet_alpha_total=cfg["dirichlet_alpha_total"],
                     dirichlet_frac=cfg["dirichlet_frac"],
+                    forced_playouts_k=cfg["forced_playouts_k"],
+                    prune_policy=cfg["prune_policy"],
                     seed=(cfg["seed"] * 1000 + iteration) * 64 + gid,
                 )
             )

@@ -29,6 +29,9 @@ pub struct SearchConfig {
     pub dirichlet_alpha_total: f32,
     pub dirichlet_frac: f32,
     pub add_noise: bool,
+    /// KataGo forced playouts: at the root, a move that has been searched gets at
+    /// least sqrt(k * prior * visits) visits. 0 = off (used only in self-play).
+    pub forced_playouts_k: f32,
 }
 
 impl Default for SearchConfig {
@@ -41,11 +44,54 @@ impl Default for SearchConfig {
             dirichlet_alpha_total: 10.0,
             dirichlet_frac: 0.25,
             add_noise: false,
+            forced_playouts_k: 0.0,
         }
     }
 }
 
 const NO_CHILD: u32 = 0; // the root is node 0 and is never anyone's child
+
+/// Minimum visits of a root move under forced playouts (KataGo): sqrt(k * prior * visits).
+pub fn forced_playouts(k: f32, prior: f32, parent_visits: f32) -> f32 {
+    (k * prior * parent_visits).sqrt()
+}
+
+/// KataGo policy target pruning. Returns the visit counts to train on, aligned
+/// with `children` (root children after a search with forced playouts).
+///
+/// Every move except the most visited one gives back up to its forced visits, as
+/// long as its PUCT score stays below the best move's (so the search would not
+/// have spent those visits on it by itself); a move left with at most one visit
+/// is dropped. The network then learns its real preferences rather than the
+/// exploration that forced playouts added.
+pub fn pruned_policy_visits(children: &[ChildInfo], cpuct: f32, forced_k: f32) -> Vec<f32> {
+    let mut out: Vec<f32> = children.iter().map(|c| c.visits as f32).collect();
+    let total: f32 = out.iter().sum();
+    if forced_k <= 0.0 || total <= 0.0 {
+        return out;
+    }
+    let best = (0..children.len())
+        .max_by(|&a, &b| {
+            children[a].visits.cmp(&children[b].visits).then(children[a].prior.total_cmp(&children[b].prior))
+        })
+        .expect("children");
+    let sqrt_n = total.sqrt();
+    let b = &children[best];
+    let best_puct = b.q + cpuct * b.prior * sqrt_n / (1.0 + b.visits as f32);
+    for (i, c) in children.iter().enumerate() {
+        if i == best || c.visits == 0 {
+            continue;
+        }
+        let n = c.visits as f32;
+        // Fewest visits that keep q + explore / (1 + n) below the best move's score.
+        let gap = best_puct - c.q;
+        let explore = cpuct * c.prior * sqrt_n;
+        let keep_at_least = if gap <= 0.0 { n } else { ((explore / gap - 1.0).floor() + 1.0).max(0.0) };
+        let reduced = (n - forced_playouts(forced_k, c.prior, total)).max(keep_at_least).min(n);
+        out[i] = if reduced <= 1.0 { 0.0 } else { reduced };
+    }
+    out
+}
 
 /// 8-byte edge: the prior is quantised to 16 bits to keep big trees small.
 #[derive(Clone, Copy, Debug)]
@@ -287,6 +333,10 @@ impl Tree {
         let mut visited = [0u64; 4]; // edges (relative index) with n + vl > 0
         let mut best_v = usize::MAX;
         let mut best_v_score = f32::NEG_INFINITY;
+        // Forced playouts: the searched move with the largest prior still below its quota.
+        let forced_k = if is_root { cfg.forced_playouts_k } else { 0.0 };
+        let mut forced = usize::MAX;
+        let mut forced_prior = f32::NEG_INFINITY;
         for (i, e) in self.edges[start..end].iter().enumerate() {
             if e.child != NO_CHILD {
                 let c = &self.nodes[e.child as usize];
@@ -300,8 +350,18 @@ impl Tree {
                         best_v_score = score;
                         best_v = i;
                     }
+                    if forced_k > 0.0
+                        && (nv as f32) < forced_playouts(forced_k, e.prior(), parent_visits)
+                        && e.prior() > forced_prior
+                    {
+                        forced_prior = e.prior();
+                        forced = i;
+                    }
                 }
             }
+        }
+        if forced != usize::MAX {
+            return start + forced;
         }
         // Pass 2: unsearched moves all share the FPU value.
         let red = if is_root { cfg.fpu_reduction_root } else { cfg.fpu_reduction };
@@ -517,6 +577,25 @@ impl Tree {
                 }
             }
         }
+        if is_root && cfg.forced_playouts_k > 0.0 {
+            let mut forced: Option<(usize, f32)> = None;
+            for (i, e) in self.edges[start..end].iter().enumerate() {
+                if e.child == NO_CHILD {
+                    continue;
+                }
+                let c = &self.nodes[e.child as usize];
+                let nv = c.n + c.vl;
+                if nv > 0
+                    && (nv as f32) < forced_playouts(cfg.forced_playouts_k, e.prior(), parent_visits)
+                    && forced.is_none_or(|(_, p)| e.prior() > p)
+                {
+                    forced = Some((start + i, e.prior()));
+                }
+            }
+            if let Some((i, _)) = forced {
+                return i;
+            }
+        }
         let red = if is_root { cfg.fpu_reduction_root } else { cfg.fpu_reduction };
         let fpu = p.q_to_move() - red * visited_mass.sqrt();
         let mut best = start;
@@ -598,6 +677,58 @@ mod tests {
         assert!(best == "d1h" || best == "e1h", "got {best}");
     }
 
+    fn child(visits: u32, prior: f32, q: f32) -> ChildInfo {
+        ChildInfo { action: 0, visits, q, prior }
+    }
+
+    #[test]
+    fn policy_target_pruning() {
+        // 400 visits: the best move; a strong alternative the search wants even more of;
+        // a weaker move explored a little beyond what it deserves; a poor move that only
+        // got its forced visits; an unsearched move. Expected values worked out by hand
+        // (best move's PUCT 0.1598; forced quotas 15.5, 8.9 and 4.0 visits).
+        let kids = [
+            child(300, 0.5, 0.10),
+            child(55, 0.3, 0.09),
+            child(40, 0.1, 0.0),
+            child(5, 0.02, -0.3),
+            child(0, 0.08, 0.0),
+        ];
+        let out = pruned_policy_visits(&kids, 1.8, 2.0);
+        assert_eq!(out[0], 300.0);
+        assert_eq!(out[1], 55.0, "a move below its PUCT share keeps every visit");
+        assert!((out[2] - (40.0 - forced_playouts(2.0, 0.1, 400.0))).abs() < 1e-4, "{}", out[2]);
+        assert_eq!(out[3], 0.0, "a poor move's forced visits are removed (1 left: dropped)");
+        assert_eq!(out[4], 0.0);
+        // Off: the raw visits.
+        assert_eq!(pruned_policy_visits(&kids, 1.8, 0.0), vec![300.0, 55.0, 40.0, 5.0, 0.0]);
+        // Never below the visits its PUCT score justifies: here at least 22.
+        let kids = [child(300, 0.5, 0.10), child(25, 0.1, 0.0), child(75, 0.4, 0.05)];
+        let out = pruned_policy_visits(&kids, 1.8, 2.0);
+        assert!(out[1] >= 22.0 && out[1] < 25.0, "{}", out[1]);
+    }
+
+    #[test]
+    fn forced_playouts_give_searched_root_moves_their_quota() {
+        use rand::Rng;
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(9);
+        let cfg = SearchConfig { forced_playouts_k: 2.0, ..Default::default() };
+        let mut tree = Tree::new(State::new());
+        for _ in 0..2000 {
+            if let Selection::Eval { node, path } = tree.select(&cfg) {
+                let st = tree.nodes[node as usize].state;
+                let logits: Vec<f32> = (0..NUM_ACTIONS).map(|_| rng.gen_range(-3.0..3.0)).collect();
+                // The root's moves look bad, so without forcing most would get a single visit.
+                let v = if path.len() == 2 { -0.9 } else { 0.0 };
+                tree.expand(node, &path, &st.legal_vec(), &logits, v, &cfg, &mut rng);
+            }
+        }
+        let n = tree.nodes[0].n as f32;
+        for c in tree.children(0).iter().filter(|c| c.visits > 0) {
+            assert!(c.visits as f32 + 1.0 >= forced_playouts(2.0, c.prior, n), "{} visits, prior {}", c.visits, c.prior);
+        }
+    }
+
     #[test]
     fn best_edge_matches_reference() {
         use rand::Rng;
@@ -607,6 +738,7 @@ mod tests {
             let mut cfg = SearchConfig::default();
             cfg.fpu_reduction = [0.0, 0.25, 0.5][round % 3];
             cfg.fpu_reduction_root = [0.0, 0.25][round % 2];
+            cfg.forced_playouts_k = [0.0, 2.0][(round / 2) % 2];
             let mut tree = Tree::new(State::new());
             // Random (non-uniform) priors and values; some selections left pending
             // so that virtual losses are in play.
