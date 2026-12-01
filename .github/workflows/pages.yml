@@ -8,6 +8,9 @@ on:
   push:
     branches: [main]
     paths: ["web/**", "wasm/**", "src/**", "python/qzero/web/**", "scripts/build_web.sh", "scripts/web_models.py", "Cargo.*", ".github/workflows/pages.yml"]
+  # A training run published a better network (qzero-train --publish-repo).
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -51,6 +54,22 @@ jobs:
           done
           echo "Falling back to building wasm-bindgen-cli from source"
           cargo install wasm-bindgen-cli --version "$V" --locked
+      - name: Newest published network (falls back to web/model.onnx)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --exclude-drafts \
+                  --json tagName,createdAt --jq '[.[] | select(.tagName | startswith("net-"))]
+                  | sort_by(.createdAt) | reverse | .[0].tagName // empty' || true)
+          if [ -n "$TAG" ] && gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+                                --pattern model.onnx --dir "$RUNNER_TEMP/net"; then
+            echo "Using network $TAG"
+            echo "MODEL=$RUNNER_TEMP/net/model.onnx" >> "$GITHUB_ENV"
+            echo "QZ_MODEL_NAME=$TAG" >> "$GITHUB_ENV"
+          else
+            echo "No network release found; using web/model.onnx"
+            echo "QZ_MODEL_NAME=web/model.onnx" >> "$GITHUB_ENV"
+          fi
       - name: Build site
         run: bash scripts/build_web.sh && cat dist/model-report.json
       - uses: actions/upload-artifact@v4

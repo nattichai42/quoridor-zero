@@ -95,6 +95,8 @@ async function setup() {
   engine.set_memory_limit_mb(MEMORY_LIMIT_MB);
   numPlanes = Engine.num_planes();
   const check = await loadCheck();
+  // Shown in the page's status line, e.g. "network main-iter0031".
+  const netName = check && check.name && check.name !== "web/model.onnx" ? ` · network ${check.name.replace(/^net-/, "")}` : "";
   const gpu = await gpuInfo();
   const forced = params.get("backend") || params.get("model");
   let lastError = null;
@@ -114,7 +116,8 @@ async function setup() {
     }
     if (params.get("model") && params.get("model") !== c.precision) continue;
     try {
-      session = await ort.InferenceSession.create(c.file, { executionProviders: [c.ep], graphOptimizationLevel: "all" });
+      const url = check && check.version ? `${c.file}?v=${check.version}` : c.file;
+      session = await ort.InferenceSession.create(url, { executionProviders: [c.ep], graphOptimizationLevel: "all" });
       if (check) {
         const d = await verify(session, check);
         log("Info", `${c.label}: ${c.file} matches reference (logits ${d.dl.toFixed(4)}, value ${d.dv.toFixed(4)})`);
@@ -128,7 +131,7 @@ async function setup() {
         await session.run({ planes: x }); // catch backends that load but cannot run the model
       }
       backend = c.ep;
-      post(`ready ${c.ep} ${c.label}${ort.env.wasm.numThreads > 1 && c.ep === "wasm" ? ", " + ort.env.wasm.numThreads + " threads" : ""}`);
+      post(`ready ${c.ep} ${c.label}${ort.env.wasm.numThreads > 1 && c.ep === "wasm" ? ", " + ort.env.wasm.numThreads + " threads" : ""}${netName}`);
       break;
     } catch (e) {
       lastError = e;

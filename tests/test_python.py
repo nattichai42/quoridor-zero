@@ -216,3 +216,77 @@ def test_engine_reports_recent_speed():
     eng.handle("stop")
     speeds = [int(l.split()[l.split().index("nps") + 1]) for l in out if l.startswith("info playertomove")]
     assert len(speeds) > 10 and all(v >= 0 for v in speeds) and speeds[-1] > 0
+
+
+class FakeGitHub:
+    """Stands in for the GitHub releases API in publisher tests."""
+
+    def __init__(self):
+        self.releases = []
+        self.n = 0
+
+    def net_releases(self):
+        return sorted(self.releases, key=lambda r: r["created_at"], reverse=True)
+
+    def create_release(self, tag, name, body):
+        if any(r["tag_name"] == tag for r in self.releases):
+            import io
+            import urllib.error
+
+            raise urllib.error.HTTPError("u", 422, "exists", {}, io.BytesIO())
+        self.n += 1
+        rel = {"id": self.n, "tag_name": tag, "name": name, "body": body, "created_at": f"{self.n:04d}",
+               "assets": [], "html_url": f"https://example/{tag}"}
+        self.releases.append(rel)
+        return rel
+
+    def upload_asset(self, release, path, name):
+        release["assets"].append({"name": name, "data": path.read_bytes()})
+        return {}
+
+    def delete_release(self, release):
+        self.releases.remove(release)
+
+    def download_asset(self, release, name, dest):
+        for a in release["assets"]:
+            if a["name"] == name:
+                dest.write_bytes(a["data"])
+                return True
+        return False
+
+
+def test_publisher_gates_publishes_and_prunes(tmp_path):
+    from qzero.net import NetConfig, QNet
+    from qzero.publish import Publisher
+
+    gh = FakeGitHub()
+    model = QNet(NetConfig(blocks=1, channels=8)).eval()
+    pub = Publisher("o/r", tmp_path / "main", games=2, visits=4, threshold=0.55, keep=2, github=gh, log=lambda m: None)
+
+    # Nothing published yet: published without a match.
+    r = pub.maybe_publish(model, "cpu", 5, {})
+    assert r["published"] == "net-main-iter0005" and "vs" not in r
+    assert {a["name"] for a in gh.releases[0]["assets"]} == {"model.onnx", "qzero.pt"}
+    assert (tmp_path / "main" / "publish" / "best.pt").exists()
+
+    # Not good enough: kept.
+    pub.threshold = 1.01
+    r = pub.maybe_publish(model, "cpu", 10, {})
+    assert r["published"] is None and r["vs"] == "net-main-iter0005" and r["wins"] + r["losses"] + r["draws"] == 2
+    assert len(gh.releases) == 1
+
+    # Good enough: published, becomes the one to beat, old releases pruned to `keep`.
+    pub.threshold = 0.0
+    for it in (15, 20):
+        assert pub.maybe_publish(model, "cpu", it, {})["published"] == f"net-main-iter{it:04d}"
+    assert [r["tag_name"] for r in gh.net_releases()] == ["net-main-iter0020", "net-main-iter0015"]
+    assert pub.best_tag() == "net-main-iter0020"
+
+    # Same iteration again (run restarted from an older checkpoint): a unique tag.
+    assert pub.maybe_publish(model, "cpu", 20, {})["published"].startswith("net-main-iter0020-")
+
+    # A fresh machine (no local copy) fetches the newest release as the one to beat.
+    fresh = Publisher("o/r", tmp_path / "other" / "main", games=2, visits=4, threshold=1.01, github=gh,
+                      log=lambda m: None)
+    r = fresh.maybe_publish(model, "cpu", 25, {})
+    assert r["published"] is None and r["vs"].startswith("net-main-iter0020-")

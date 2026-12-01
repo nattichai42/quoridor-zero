@@ -350,7 +350,8 @@ def evaluate_vs(model, device, opponent: str, games: int, visits: int, seed: int
 
 
 # Flags that only affect the current invocation and are not saved in config.json.
-SESSION_ONLY = ("run", "preset", "max_hours", "prune_data", "stop_url")
+SESSION_ONLY = ("run", "preset", "max_hours", "prune_data", "stop_url", "publish_repo", "publish_every",
+                "publish_games", "publish_threshold", "publish_keep")
 
 
 def prune_data(run: Path, window: int) -> int:
@@ -412,6 +413,16 @@ def main(argv=None) -> None:
                     help="overlap tree search and network evaluation with two game groups (default: on for CUDA)")
     ap.add_argument("--no-adjudicate", dest="adjudicate", action="store_false", default=None,
                     help="score games that hit --max-plies as draws instead of giving them to the race leader")
+    ap.add_argument("--publish-repo", dest="publish_repo", default=None,
+                    help="owner/repo: publish each better network as a GitHub release while training "
+                         "(needs a token in GITHUB_TOKEN or QZ_GITHUB_TOKEN)")
+    ap.add_argument("--publish-every", dest="publish_every", type=int, default=5,
+                    help="iterations between checks against the last published network")
+    ap.add_argument("--publish-games", dest="publish_games", type=int, default=40)
+    ap.add_argument("--publish-threshold", dest="publish_threshold", type=float, default=0.55,
+                    help="score needed against the last published network")
+    ap.add_argument("--publish-keep", dest="publish_keep", type=int, default=10,
+                    help="network releases to keep (older ones are deleted)")
     args = ap.parse_args(argv)
     session_start = time.time()
 
@@ -553,6 +564,18 @@ def main(argv=None) -> None:
             flush=True,
         )
 
+    publisher = None
+    if args.publish_repo:
+        from .publish import Publisher, github_token
+
+        if not github_token():
+            print("Publishing off: --publish-repo needs a GitHub token in GITHUB_TOKEN or QZ_GITHUB_TOKEN", flush=True)
+        else:
+            publisher = Publisher(args.publish_repo, run, games=args.publish_games, visits=cfg["eval_visits"],
+                                  threshold=args.publish_threshold, keep=args.publish_keep)
+            print(f"Publishing to {args.publish_repo} releases: every {args.publish_every} iterations, "
+                  f"if it scores {args.publish_threshold:.0%}+ against the last published network", flush=True)
+
     stop = StopControl(run / "STOP", args.stop_url)
     if args.stop_url:
         print(f"Stop switch: change the text at {args.stop_url} to stop gracefully", flush=True)
@@ -626,6 +649,13 @@ def main(argv=None) -> None:
         if cfg["eval_every"] > 0 and iteration % cfg["eval_every"] == 0 and not cut_short:
             r = evaluate_vs(model, device, cfg["eval_opponent"], cfg["eval_games"], cfg["eval_visits"], seed=iteration)
             record["eval"] = {"opponent": cfg["eval_opponent"], **r}
+        if publisher is not None and iteration % max(args.publish_every, 1) == 0 and not cut_short:
+            try:
+                stats = {"self-play games this iteration": record["games"],
+                         "policy loss": f"{losses['policy_loss']:.3f}", "value loss": f"{losses['value_loss']:.3f}"}
+                record["publish"] = publisher.maybe_publish(model, device, iteration, cfg, stats)
+            except Exception as e:  # never let publishing stop training
+                record["publish"] = {"error": f"{type(e).__name__}: {e}"}
         record["total_s"] = time.time() - t0
         with open(run / "log.jsonl", "a") as fh:
             fh.write(json.dumps(record) + "\n")
@@ -641,6 +671,14 @@ def main(argv=None) -> None:
         if "eval" in record:
             e = record["eval"]
             msg += f" | vs {e['opponent']}: {e['wins']}W {e['losses']}L {e['draws']}D (Elo {e['elo']:+.0f})"
+        if "publish" in record:
+            p = record["publish"]
+            if "error" in p:
+                msg += f" | publish failed ({p['error'][:160]}), will retry"
+            else:
+                if "vs" in p:
+                    msg += f" | vs {p['vs']}: {p['wins']}W {p['losses']}L {p['draws']}D ({p['score']:.0%})"
+                msg += f" -> published {p['published']}" if p["published"] else " -> not better, kept"
         if cut_short:
             msg += f" | ended early with {len(z)} samples"
         print(msg, flush=True)

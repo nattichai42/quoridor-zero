@@ -17,7 +17,9 @@ Needs only numpy, onnx, onnxruntime and onnxconverter-common (no PyTorch / Rust)
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -142,6 +144,10 @@ def main(argv=None) -> int:
         "planes": planes[picks].ravel().round(6).tolist(),
         "logits": ref[0][picks].ravel().round(5).tolist(),
         "value": ref[1][picks].round(5).tolist(),
+        # The page loads network files as model*.onnx?v=<version>, so a browser never
+        # pairs a cached older network with these reference outputs.
+        "version": hashlib.sha256((out / "model.onnx").read_bytes()).hexdigest()[:12],
+        "name": os.environ.get("QZ_MODEL_NAME", ""),
     }
     (out / "model-check.json").write_text(json.dumps(check))
 

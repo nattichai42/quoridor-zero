@@ -149,6 +149,36 @@ With `--max-hours H` the last iteration is shortened to fit in H hours instead o
 The trainer flags that make this work are usable anywhere: `--max-hours H` stops after the last iteration
 that fits in H hours, and `--prune-data` deletes self-play files that have left the replay window.
 
+### Publishing better networks while training
+
+With a GitHub token, a run publishes each network that beats the previous one as a
+[GitHub release](https://github.com/nattichai42/quoridor-zero/releases), during the session:
+
+```bash
+QZ_GITHUB_TOKEN=... qzero-train --run runs/main --publish-repo nattichai42/quoridor-zero
+```
+
+* every `--publish-every` iterations (5) the training network plays `--publish-games` games (40) against
+  the last published network and is published if it scores `--publish-threshold` (55%) or more;
+* a release `net-<run>-iterNNNN` holds `model.onnx` (website) and `qzero.pt` (engine, evaluation); only
+  the newest `--publish-keep` (10) are kept;
+* each release rebuilds the website with that network (its name shows in the status line);
+* a failed upload is logged and retried at the next check; it never stops training.
+
+The Kaggle notebook does this when it has a `GITHUB_TOKEN` secret (setup steps are at the top of
+the notebook), and checks the session's final network once more before it ends. Use a fine-grained
+token limited to this repository with **Contents: Read and write** only.
+
+The newest network is always at the same address:
+
+```bash
+curl -L -o qzero.pt https://github.com/nattichai42/quoridor-zero/releases/latest/download/qzero.pt
+```
+
+```bash
+qzero-engine --model qzero.pt
+```
+
 ### How strong will it get, and how long does it take?
 
 Nobody can promise "as strong as Ishtar": that depends on compute, network
@@ -408,3 +438,4 @@ positions (identical legal moves, distances and selections), and self-play games
 | `wasm/` | WebAssembly bindings of the Rust core for the website |
 | `web/engine-worker.js` | in-browser engine: WebAssembly search + onnxruntime-web network |
 | `python/qzero/export.py` | checkpoint → ONNX export for the website |
+| `python/qzero/publish.py` | publishing better networks to GitHub releases during training |
