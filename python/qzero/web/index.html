@@ -74,7 +74,7 @@
         <select id="plimit"></select></label>
       <button id="new">New</button><button id="back">◀</button><button id="fwd">▶</button><button id="flip">Flip</button>
     </div>
-    <div class="stats"><span>P1 win <b id="win">–</b></span><span>Visits <b id="nvis">0</b></span><span>Depth <b id="depth">0</b></span></div>
+    <div class="stats"><span>P1 win <b id="win">–</b></span><span>Visits <b id="nvis">0</b></span><span>Depth <b id="depth">0</b></span><span title="Visits per second of the current search">Speed <b id="nps">–</b></span></div>
     <table>
       <thead><tr><th>Move</th><th>P1 win</th><th>Visits</th><th>Line</th></tr></thead>
       <tbody id="pvs"></tbody>
@@ -149,6 +149,7 @@ let analyzing = false;
 let awaitingLegal = true;
 let engineThinking = false;
 let lastInfo = { score: 0.5, ptm: 1, visits: 0, depth: 0, pvs: [] };
+let lastNps = 0; // kept between searches so the last measured speed stays visible
 
 function current() {
   let s = start;
@@ -239,6 +240,7 @@ function onLine(line) {
     } else {
       lastInfo.score = parseFloat(get("score")); lastInfo.ptm = +get("playertomove");
       lastInfo.visits = +get("visits"); lastInfo.depth = +get("depth");
+      if (get("nps") !== undefined) lastNps = +get("nps");
     }
     showInfo();
   } else if (line.startsWith("bestmove ")) {
@@ -410,6 +412,7 @@ function showInfo() {
   const lim = parseInt($("plimit").value, 10) || Infinity;
   $("nvis").textContent = lastInfo.visits.toLocaleString() + (analyzing && lastInfo.visits >= lim ? " (limit)" : "");
   $("depth").textContent = lastInfo.depth;
+  $("nps").textContent = lastNps > 0 ? lastNps.toLocaleString() + "/s" : "–";
   const tb = $("pvs");
   tb.innerHTML = "";
   lastInfo.pvs.filter(Boolean).forEach((m) => {

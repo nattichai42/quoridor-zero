@@ -17,7 +17,7 @@ Commands (one per line / WebSocket message):
 
 Output:
 
-    info playertomove <1|2> score <0..1> visits <n> depth <d> time <ms>
+    info playertomove <1|2> score <0..1> visits <n> depth <d> time <ms> nps <visits/s>
     info multipv <k> score <0..1> visits <n> visitspct <0..1> pv <moves...>
     bestmove <move>
     log <Level>: <message>
@@ -194,7 +194,8 @@ class EngineSession:
         q = top[0]["q"] if top and top[0]["visits"] > 0 else searcher.value
         self.send(
             f"info playertomove {state.to_move + 1} score {win_probability(q):.4f} "
-            f"visits {searcher.visits} depth {searcher.depth} time {ms}"
+            f"visits {searcher.visits} depth {searcher.depth} time {ms} "
+            f"nps {round((searcher.visits - self.player.start_visits) * 1000 / ms) if ms > 0 else 0}"
         )
         for k, m in enumerate(top, start=1):
             if m["visits"] == 0:

@@ -28,6 +28,7 @@ class MctsPlayer:
         self.batch = batch
         # Keep the part of the previous search tree that leads to the new position.
         self.reuse = reuse
+        self.start_visits = 0
         self.searcher = Searcher(cpuct=cpuct, fpu_reduction=fpu_reduction, policy_temp=policy_temp, seed=seed)
 
     def effective_batch(self, visits: int) -> int:
@@ -49,7 +50,8 @@ class MctsPlayer:
         position that was already explored returns sooner.
         """
         s = self.searcher
-        s.set_position(state, reuse=self.reuse)
+        # Visits carried over from earlier searches (tree reuse); speed counts only new ones.
+        self.start_visits = s.set_position(state, reuse=self.reuse)
         if state.winner is not None:
             return s
         target = self.visits if visits is None else visits

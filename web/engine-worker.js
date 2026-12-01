@@ -157,11 +157,14 @@ function winProb(q) {
   return Math.min(1, Math.max(0, (q + 1) / 2));
 }
 
-function report(t0) {
+// `startVisits`: visits already in the (reused) tree when this search began, so
+// nps counts only the work done by this search.
+function report(t0, startVisits) {
   const visits = Math.max(engine.visits(), 1);
   const ms = Math.round(performance.now() - t0);
+  const nps = ms > 0 ? Math.round(((engine.visits() - startVisits) * 1000) / ms) : 0;
   post(`info playertomove ${engine.to_move() + 1} score ${winProb(engine.best_value()).toFixed(4)} ` +
-    `visits ${engine.visits()} depth ${engine.depth()} time ${ms}`);
+    `visits ${engine.visits()} depth ${engine.depth()} time ${ms} nps ${nps}`);
   const top = JSON.parse(engine.top_moves(opts.multipv, opts.glendenning, 12));
   top.forEach((m, i) => {
     if (m.visits === 0) return;
@@ -171,7 +174,7 @@ function report(t0) {
 }
 
 async function search(target, reportBest, ctx) {
-  engine.start_search(); // keeps the explored part of the previous tree
+  const startVisits = engine.start_search(); // keeps the explored part of the previous tree
   const t0 = performance.now();
   let lastInfo = t0;
   let lastYield = t0;
@@ -193,7 +196,7 @@ async function search(target, reportBest, ctx) {
     engine.apply(out.logits.data, out.value.data);
     const now = performance.now();
     if (now - lastInfo > 300) {
-      report(t0);
+      report(t0, startVisits);
       lastInfo = now;
     }
     if (now - lastYield > 15) {
@@ -201,7 +204,7 @@ async function search(target, reportBest, ctx) {
       lastYield = performance.now();
     }
   }
-  report(t0);
+  report(t0, startVisits);
   if (reportBest) {
     const best = engine.best_move(opts.glendenning) || engine.legal_moves(opts.glendenning).split(" ")[0];
     post(`bestmove ${best}`);
