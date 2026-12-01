@@ -12,12 +12,14 @@ dependencies = ["numpy>=1.24", "torch>=2.1", "websockets>=12"]
 [project.optional-dependencies]
 dev = ["pytest"]
 export = ["onnx", "onnxruntime"]
+hub = ["huggingface_hub>=0.24"]
 
 [project.scripts]
 qzero-train = "qzero.train:main"
 qzero-engine = "qzero.server:main"
 qzero-eval = "qzero.evaluate:main"
 qzero-export = "qzero.export:main"
+qzero-worker = "qzero.worker:main"
 
 [tool.maturin]
 python-source = "python"

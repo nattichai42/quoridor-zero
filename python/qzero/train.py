@@ -287,6 +287,31 @@ def run_selfplay(groups: list[SelfPlay], evaluators: list, target_samples: int, 
     return data, results, tot["evals"], elapsed, timing
 
 
+# Settings that decide how self-play games are played (shared with workers).
+SELFPLAY_KEYS = ("full_visits", "fast_visits", "full_prob", "temp_plies", "temperature", "max_plies", "adjudicate",
+                 "leaves_per_game", "cpuct", "dirichlet_alpha_total", "dirichlet_frac", "forced_playouts_k",
+                 "prune_policy")
+
+
+def selfplay_settings(cfg: dict) -> dict:
+    merged = {**DEFAULTS, **PRESETS["gpu"], **cfg}
+    return {k: merged[k] for k in SELFPLAY_KEYS}
+
+
+def make_selfplay_groups(settings: dict, games: int, devices: list, per_device: int, models: list,
+                         infer_mode: str, seed: int) -> tuple[list, list]:
+    """`games` parallel games per device, split into `per_device` groups (two for
+    pipelining: one searches while the other waits for the network). Returns
+    (groups, evaluators); `models[i]` evaluates on `devices[i]`."""
+    groups, evaluators = [], []
+    for di, dev in enumerate(devices):
+        ev = Evaluator(models[di], dev, mode=infer_mode)
+        for g in range(per_device):
+            groups.append(SelfPlay(max(1, games // per_device), seed=seed + di * per_device + g, **settings))
+            evaluators.append(ev)
+    return groups, evaluators
+
+
 def generate_bootstrap(games: int, rng: np.random.Generator, max_plies: int = 200):
     """Games of the alpha-beta baseline against itself, as a warm start.
 
@@ -397,7 +422,89 @@ def evaluate_vs(model, device, opponent: str, games: int, visits: int, seed: int
 
 # Flags that only affect the current invocation and are not saved in config.json.
 SESSION_ONLY = ("run", "preset", "max_hours", "prune_data", "stop_url", "publish_repo", "publish_every",
-                "publish_games", "publish_threshold", "publish_keep")
+                "publish_games", "publish_threshold", "publish_keep", "hub", "hub_max_stale")
+
+
+class HubLink:
+    """The trainer's side of distributed self-play (see hub.py).
+
+    Shares the current network after every iteration (in the background), and
+    collects the games workers uploaded since the last iteration.
+    """
+
+    def __init__(self, hub, run: Path, max_stale: int = 10, log=print):
+        self.hub = hub
+        self.run = run
+        self.max_stale = max_stale
+        self.log = log
+        self._thread: threading.Thread | None = None
+        self.shared = 0
+
+    def share(self, model, iteration: int, cfg: dict) -> None:
+        """Upload the network for the workers (skipped while the previous upload runs)."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        d = self.run / "hub"
+        d.mkdir(exist_ok=True)
+        pt = d / "latest.pt"
+        save_checkpoint(pt, model, iteration=iteration)
+        info = {"iteration": iteration, "run": self.run.name, "selfplay": selfplay_settings(cfg)}
+        compact = self.shared > 0 and self.shared % 20 == 0
+
+        def work():
+            try:
+                self.hub.publish_net(pt, info)
+                if compact:
+                    self.hub.compact()
+            except Exception as e:  # workers keep using the previous network
+                self.log(f"Hub: could not share network {iteration} ({type(e).__name__}: {e})")
+
+        self.shared += 1
+        self._thread = threading.Thread(target=work, daemon=True)
+        self._thread.start()
+
+    def wait(self, timeout: float = 300.0) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def collect(self, iteration: int) -> tuple[tuple | None, dict]:
+        """Download the workers' new games into the run's data folder and remove
+        them from the hub. Games from networks more than `max_stale` iterations
+        old are dropped. Returns (fields or None, summary)."""
+        summary = {"files": 0, "samples": 0, "workers": 0, "dropped_stale": 0}
+        try:
+            shards = self.hub.shards()
+        except Exception as e:
+            self.log(f"Hub: could not list worker games ({type(e).__name__}: {e})")
+            return None, summary
+        stale = [s for s in shards if s.net_iteration < iteration - self.max_stale]
+        parts, used, workers = [], [], set()
+        tmp = self.run / "hub" / "incoming"
+        tmp.mkdir(parents=True, exist_ok=True)
+        for s in shards:
+            if s in stale:
+                continue
+            local = tmp / Path(s.path).name
+            try:
+                if self.hub.download_shard(s, local):
+                    parts.append(load_samples(local))
+                    workers.add(s.worker)
+                used.append(s)
+            except Exception as e:  # unreadable file: skip it this time
+                self.log(f"Hub: skipped {s.path} ({type(e).__name__}: {e})")
+            finally:
+                local.unlink(missing_ok=True)
+        fields = None
+        if parts:
+            fields = tuple(np.concatenate([p[i] for p in parts]) for i in range(ReplayBuffer.FIELDS))
+            save_samples(self.run / "data" / f"iter_{iteration:04d}_hub{int(time.time())}.npz", *fields)
+            summary.update(files=len(parts), samples=int(len(fields[2])), workers=len(workers))
+        summary["dropped_stale"] = len(stale)
+        try:
+            self.hub.delete_shards(used + stale)
+        except Exception as e:  # deleted next time; already-used files are recognised by name
+            self.log(f"Hub: could not remove used game files ({type(e).__name__}: {e})")
+        return fields, summary
 
 
 def prune_data(run: Path, window: int) -> int:
@@ -462,6 +569,11 @@ def main(argv=None) -> None:
                     help="train on raw visit counts instead of removing forced playouts from the policy target")
     ap.add_argument("--no-adjudicate", dest="adjudicate", action="store_false", default=None,
                     help="score games that hit --max-plies as draws instead of giving them to the race leader")
+    ap.add_argument("--hub", default=None,
+                    help="distributed self-play: share the network with workers and train on their games too. "
+                         "A Hugging Face dataset 'user/name' (token in HF_TOKEN) or 'dir:<folder>'")
+    ap.add_argument("--hub-max-stale", dest="hub_max_stale", type=int, default=10,
+                    help="ignore worker games played by networks more than this many iterations old")
     ap.add_argument("--publish-repo", dest="publish_repo", default=None,
                     help="owner/repo: publish each better network as a GitHub release while training "
                          "(needs a token in GITHUB_TOKEN or QZ_GITHUB_TOKEN)")
@@ -588,32 +700,12 @@ def main(argv=None) -> None:
         print(f"Loaded {loaded} samples from {len(data_files)} data files")
 
     # `games` is the number of parallel games per self-play device.
-    groups, evaluators = [], []
+    evaluators: list = []
     refresh_inference()
-    for di, dev in enumerate(devices):
-        ev = Evaluator(infer_models[di], dev, mode=infer_mode)
-        for g in range(per_device):
-            gid = di * per_device + g
-            groups.append(
-                SelfPlay(
-                    cfg["games"] // per_device,
-                    full_visits=cfg["full_visits"],
-                    fast_visits=cfg["fast_visits"],
-                    full_prob=cfg["full_prob"],
-                    temp_plies=cfg["temp_plies"],
-                    temperature=cfg["temperature"],
-                    max_plies=cfg["max_plies"],
-                    adjudicate=cfg.get("adjudicate", True),
-                    leaves_per_game=cfg["leaves_per_game"],
-                    cpuct=cfg["cpuct"],
-                    dirichlet_alpha_total=cfg["dirichlet_alpha_total"],
-                    dirichlet_frac=cfg["dirichlet_frac"],
-                    forced_playouts_k=cfg["forced_playouts_k"],
-                    prune_policy=cfg["prune_policy"],
-                    seed=(cfg["seed"] * 1000 + iteration) * 64 + gid,
-                )
-            )
-            evaluators.append(ev)
+    groups, evaluators[:] = make_selfplay_groups(
+        selfplay_settings(cfg), cfg["games"], devices, per_device, infer_models, infer_mode,
+        seed=(cfg["seed"] * 1000 + iteration) * 64,
+    )
 
     if iteration == 0 and cfg.get("bootstrap_games", 0) > 0 and not (run / "data" / "bootstrap.npz").exists():
         t0 = time.time()
@@ -645,6 +737,18 @@ def main(argv=None) -> None:
             print(f"Publishing to {args.publish_repo} releases: every {args.publish_every} iterations, "
                   f"if it scores {args.publish_threshold:.0%}+ against the last published network", flush=True)
 
+    link = None
+    if args.hub:
+        from .hub import open_hub
+
+        try:
+            link = HubLink(open_hub(args.hub), run, max_stale=args.hub_max_stale)
+            link.share(model, iteration, cfg)
+            print(f"Distributed self-play via {link.hub!r}: workers get each new network and their games "
+                  "are added every iteration", flush=True)
+        except Exception as e:
+            print(f"Hub off: could not open {args.hub} ({type(e).__name__}: {e})", flush=True)
+
     stop = StopControl(run / "STOP", args.stop_url)
     if args.stop_url:
         print(f"Stop switch: change the text at {args.stop_url} to stop gracefully", flush=True)
@@ -664,21 +768,31 @@ def main(argv=None) -> None:
                 break
         iteration += 1
         t0 = time.time()
+        # Games from workers count towards this iteration: less self-play here.
+        hub_fields, hub_summary = link.collect(iteration) if link is not None else (None, None)
+        hub_n = len(hub_fields[2]) if hub_fields is not None else 0
+        target = cfg["samples_per_iter"]
+        if hub_n:
+            target = max(target // 4, target - hub_n)
         monitor = GpuMonitor(devices)
         fields, results, evals, sp_time, timing = run_selfplay(
-            groups, evaluators, cfg["samples_per_iter"], should_stop=stop.check, deadline=deadline
+            groups, evaluators, target, should_stop=stop.check, deadline=deadline
         )
         z = fields[2]
         gpu_util = monitor.stop()
-        cut_short = len(z) < cfg["samples_per_iter"]
+        cut_short = len(z) < target
         if len(z) == 0:
             iteration -= 1
+            if hub_n:
+                buf.add(*hub_fields)  # already saved; trained on next time
             print("Stopped before any new samples were produced. Checkpoint is saved; rerun to resume.", flush=True)
             break
         save_samples(run / "data" / f"iter_{iteration:04d}.npz", *fields)
         buf.add(*fields)
+        if hub_n:
+            buf.add(*hub_fields)
 
-        steps = max(1, math.ceil(len(z) * cfg["sample_reuse"] / cfg["batch_size"]))
+        steps = max(1, math.ceil((len(z) + hub_n) * cfg["sample_reuse"] / cfg["batch_size"]))
         t1 = time.time()
         losses = train_steps(model, opt, buf, steps, cfg, device, rng, scaler)
         refresh_inference()
@@ -689,6 +803,8 @@ def main(argv=None) -> None:
         os.replace(run / "latest.tmp", latest)
         if iteration % cfg["snapshot_every"] == 0:
             save_checkpoint(run / f"iter_{iteration:04d}.pt", model, iteration=iteration, config=cfg)
+        if link is not None:
+            link.share(model, iteration, cfg)
 
         finished = results
         p1_wins = sum(1 for w, _, _ in finished if w == 0)
@@ -713,6 +829,8 @@ def main(argv=None) -> None:
             "train_s": train_time,
             **losses,
         }
+        if hub_summary is not None:
+            record["hub"] = hub_summary
         if cut_short:
             record["partial"] = True
         if cfg["eval_every"] > 0 and iteration % cfg["eval_every"] == 0 and not cut_short:
@@ -739,6 +857,11 @@ def main(argv=None) -> None:
             + (f", GPU busy {gpu_util:.0f}%" if gpu_util is not None else "")
             + (f", {len(devices)} GPUs" if len(devices) > 1 else "")
         )
+        if hub_summary is not None and (hub_summary["samples"] or hub_summary["dropped_stale"]):
+            msg += (f" | + {hub_summary['samples']:,} worker samples ({hub_summary['files']} files, "
+                    f"{hub_summary['workers']} workers)")
+            if hub_summary["dropped_stale"]:
+                msg += f", {hub_summary['dropped_stale']} old files dropped"
         if "eval" in record:
             e = record["eval"]
             msg += f" | vs {e['opponent']}: {e['wins']}W {e['losses']}L {e['draws']}D (Elo {e['elo']:+.0f})"
@@ -762,6 +885,8 @@ def main(argv=None) -> None:
             why = stop.reason or "time limit (--max-hours)"
             print(f"Stopped ({why}). Checkpoint is saved; rerun to resume.", flush=True)
             break
+    if link is not None:
+        link.wait()  # let the last network reach the workers
 
 
 if __name__ == "__main__":

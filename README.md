@@ -179,6 +179,36 @@ curl -L -o qzero.pt https://github.com/nattichai42/quoridor-zero/releases/latest
 qzero-engine --model qzero.pt
 ```
 
+### Distributed self-play (Colab, your Mac, friends)
+
+Self-play is the slow part, and games from any machine can feed one trainer. Workers play with the
+trainer's current network and upload their games to a shared, private Hugging Face dataset; the
+trainer adds them to its own every iteration (and plays correspondingly fewer itself), and shares
+each new network with the workers.
+
+1. Create a free Hugging Face account and a **Write** access token (Settings → Access Tokens).
+2. Trainer: `HF_TOKEN=... qzero-train --run runs/main --hub <hf-user>/qzero-selfplay`. In the Kaggle
+   notebook: add the `HF_TOKEN` secret and set `HUB_REPO`.
+3. Workers, with the same name:
+   * **Colab**: open [`notebooks/colab_worker.ipynb`](notebooks/colab_worker.ipynb) (GitHub →
+     *Open in Colab*, or File → Upload notebook), choose a T4 GPU, add the `HF_TOKEN` secret, set
+     `HUB_REPO`, Run all;
+   * **any computer** (Mac, Linux, Windows; uses the GPU if there is one):
+
+     ```bash
+     pip install huggingface_hub
+     ```
+
+     ```bash
+     HF_TOKEN=... qzero-worker --hub <hf-user>/qzero-selfplay
+     ```
+
+Workers upload every 10 minutes (`--upload-minutes`) and then switch to the newest network. The
+trainer ignores games from networks more than 10 iterations old (`--hub-max-stale`) and deletes
+the game files it has used. Each side keeps working if the other is not running: a worker waits for
+a first network (or shares one with `--init-model`), and a trainer without workers trains alone.
+For testing, `--hub dir:<folder>` uses a folder instead of Hugging Face.
+
 ### How strong will it get, and how long does it take?
 
 Nobody can promise "as strong as Ishtar": that depends on compute, network
@@ -454,3 +484,4 @@ positions (identical legal moves, distances and selections), and self-play games
 | `web/engine-worker.js` | in-browser engine: WebAssembly search + onnxruntime-web network |
 | `python/qzero/export.py` | checkpoint → ONNX export for the website |
 | `python/qzero/publish.py` | publishing better networks to GitHub releases during training |
+| `python/qzero/hub.py`, `worker.py` | distributed self-play: shared storage and the worker |

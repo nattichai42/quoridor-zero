@@ -328,3 +328,36 @@ def test_aux_predictions_train_and_old_networks_load(tmp_path):
     assert torch.allclose(loaded(x)[1], model.eval()(x)[1])
     save_checkpoint(tmp_path / "new.pt", model)
     assert len(load_model(tmp_path / "new.pt")[0](x)) == 2
+
+
+def test_hub_collects_worker_games_and_drops_stale(tmp_path):
+    import numpy as np
+
+    from qzero.hub import DirHub, parse_shard
+    from qzero.train import HubLink, load_samples, save_samples
+
+    hub = DirHub(tmp_path / "hub")
+    run = tmp_path / "run"
+    (run / "data").mkdir(parents=True)
+
+    def shard(n, worker, net_it):
+        f = tmp_path / f"{worker}-{net_it}.npz"
+        z = np.ones(n, np.float32)
+        save_samples(f, np.zeros((n, 12, 9, 9), np.float32), np.zeros((n, 209), np.float32), z, z,
+                     np.full(n, 7.0, np.float32), np.full(n, 2.0, np.float32))
+        return hub.upload_shard(f, worker, net_it, n)
+
+    name = shard(5, "colab-1", 30)
+    assert parse_shard(name).net_iteration == 30 and parse_shard(name).samples == 5
+    shard(3, "mac", 28)
+    shard(4, "colab-1", 10)  # played by a network 20 iterations old
+    assert len(hub.shards()) == 3
+
+    link = HubLink(hub, run, max_stale=10, log=lambda m: None)
+    fields, summary = link.collect(iteration=31)
+    assert summary == {"files": 2, "samples": 8, "workers": 2, "dropped_stale": 1}
+    assert len(fields[2]) == 8 and float(fields[4][0]) == 7.0
+    assert hub.shards() == []  # used and stale files removed
+    saved = list((run / "data").glob("iter_0031_hub*.npz"))
+    assert len(saved) == 1 and len(load_samples(saved[0])[2]) == 8
+    assert link.collect(iteration=32)[0] is None
