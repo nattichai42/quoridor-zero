@@ -161,10 +161,24 @@ function winProb(q) {
 
 // `startVisits`: visits already in the (reused) tree when this search began, so
 // nps counts only the work done by this search.
+// Recent (time, visits) samples of the current search, for the current speed.
+let speedSamples = [];
+const SPEED_WINDOW_MS = 2000;
+
+// Visits per second over the last ~2 s (since the start of the search until then).
+function currentSpeed(now, visits, t0, startVisits) {
+  speedSamples.push([now, visits]);
+  while (speedSamples.length > 2 && speedSamples[1][0] <= now - SPEED_WINDOW_MS) speedSamples.shift();
+  const [t, v] = speedSamples[0];
+  if (now - t >= 500) return Math.round(((visits - v) * 1000) / (now - t));
+  return now > t0 ? Math.round(((visits - startVisits) * 1000) / (now - t0)) : 0;
+}
+
 function report(t0, startVisits) {
   const visits = Math.max(engine.visits(), 1);
-  const ms = Math.round(performance.now() - t0);
-  const nps = ms > 0 ? Math.round(((engine.visits() - startVisits) * 1000) / ms) : 0;
+  const now = performance.now();
+  const ms = Math.round(now - t0);
+  const nps = currentSpeed(now, engine.visits(), t0, startVisits);
   post(`info playertomove ${engine.to_move() + 1} score ${winProb(engine.best_value()).toFixed(4)} ` +
     `visits ${engine.visits()} depth ${engine.depth()} time ${ms} nps ${nps}`);
   const top = JSON.parse(engine.top_moves(opts.multipv, opts.glendenning, 12));
@@ -179,13 +193,17 @@ function report(t0, startVisits) {
 // is still chosen with good information, up to opts.batch and the visit budget.
 function batchSize(target, remaining) {
   const byTarget = Math.floor(Math.sqrt(target) * 2);
-  const byTree = Math.max(8, Math.floor(Math.sqrt(Math.max(engine.visits(), 1)) * 2));
+  // Long searches start with big batches (as Ishtar's Medium/Long do): ~1 per 400
+  // visits of the budget, between 8 and 256.
+  const floor = Math.min(256, Math.max(8, Math.floor(target / 400)));
+  const byTree = Math.max(floor, Math.floor(Math.sqrt(Math.max(engine.visits(), 1)) * 2));
   return Math.max(1, Math.min(opts.batch, byTarget, byTree, remaining));
 }
 
 async function search(target, reportBest, ctx) {
   const startVisits = engine.start_search(); // keeps the explored part of the previous tree
   const t0 = performance.now();
+  speedSamples = [[t0, startVisits]];
   let lastInfo = t0;
   let lastYield = t0;
   let stalls = 0;

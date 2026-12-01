@@ -17,7 +17,7 @@ Commands (one per line / WebSocket message):
 
 Output:
 
-    info playertomove <1|2> score <0..1> visits <n> depth <d> time <ms> nps <visits/s>
+    info playertomove <1|2> score <0..1> visits <n> depth <d> time <ms> nps <visits/s, last ~2 s>
     info multipv <k> score <0..1> visits <n> visitspct <0..1> pv <moves...>
     bestmove <move>
     log <Level>: <message>
@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 from typing import Callable, Optional
 
 from ._core import State
@@ -169,6 +170,7 @@ class EngineSession:
 
     def _search(self, state: State, visits: int, report_best: bool) -> None:
         start = time.monotonic()
+        self._speed = None  # recent (time, visits) samples; set at the first report
 
         def progress(searcher):
             self._report(searcher, state, start)
@@ -186,6 +188,20 @@ class EngineSession:
 
             self.send(f"bestmove {action_name(best, self.glendenning)}")
 
+    def _current_speed(self, visits: int, start: float, window: float = 2.0) -> int:
+        """Visits per second over the last ~2 s of this search (from its start until then)."""
+        now = time.monotonic()
+        if getattr(self, "_speed", None) is None:
+            self._speed = deque([(start, self.player.start_visits)])
+        samples = self._speed
+        samples.append((now, visits))
+        while len(samples) > 2 and samples[1][0] <= now - window:
+            samples.popleft()
+        t, v = samples[0]
+        if now - t >= 0.5:
+            return round((visits - v) / (now - t))
+        return round((visits - self.player.start_visits) / (now - start)) if now > start else 0
+
     def _report(self, searcher, state: State, start: float) -> None:
         total = max(searcher.visits, 1)
         ms = int((time.monotonic() - start) * 1000)
@@ -195,7 +211,7 @@ class EngineSession:
         self.send(
             f"info playertomove {state.to_move + 1} score {win_probability(q):.4f} "
             f"visits {searcher.visits} depth {searcher.depth} time {ms} "
-            f"nps {round((searcher.visits - self.player.start_visits) * 1000 / ms) if ms > 0 else 0}"
+            f"nps {self._current_speed(searcher.visits, start)}"
         )
         for k, m in enumerate(top, start=1):
             if m["visits"] == 0:

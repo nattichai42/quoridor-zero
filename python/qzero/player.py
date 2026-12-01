@@ -47,12 +47,18 @@ class MctsPlayer:
         self._pool = None
 
     def effective_batch(self, target: int, tree_visits: int = 0) -> int:
-        """Leaves per network call. Big batches use the GPU well, but each leaf in a
-        batch is chosen without knowing the others' results (virtual loss), so a
-        batch should stay small relative to the tree: about 2*sqrt(visits), capped
-        by `batch` and by the visit budget of this search."""
+        """Leaves per network call.
+
+        Big batches use the GPU well, but each leaf in a batch is chosen without
+        knowing the others' results (virtual loss), so a batch should stay small
+        relative to the tree: about 2*sqrt(visits). Long searches start bigger,
+        like Ishtar's Medium/Long settings: the smallest batch is about 1 per 400
+        visits of the budget (8 for quick moves, 256 for 100k+ visits), since the
+        first few thousand visits matter little in a search that long. Capped by
+        `batch` and by 2*sqrt(budget)."""
         by_target = int(math.sqrt(max(target, 1)) * 2)
-        by_tree = max(8, int(math.sqrt(max(tree_visits, 1)) * 2))
+        floor = min(256, max(8, target // 400))
+        by_tree = max(floor, int(math.sqrt(max(tree_visits, 1)) * 2))
         return max(1, min(self.batch, by_target, by_tree))
 
     def search(
@@ -100,7 +106,7 @@ class MctsPlayer:
             outstanding = s.pending  # leaves already in flight count towards the budget
             remaining = 10**9 if unlimited else target - s.visits - outstanding
             planes = (
-                s.prepare(min(self.effective_batch(10**9 if unlimited else target, s.visits), remaining))
+                s.prepare(min(self.effective_batch(10_000_000 if unlimited else target, s.visits), remaining))
                 if remaining > 0
                 else np.zeros((0,))
             )

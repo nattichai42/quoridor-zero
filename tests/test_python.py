@@ -182,3 +182,37 @@ def test_stop_control_file_and_url(tmp_path):
         assert sc.check()
     finally:
         srv.shutdown()
+
+
+def test_batch_sizes_scale_with_budget():
+    from qzero.net import UniformEvaluator
+    from qzero.player import MctsPlayer
+
+    p = MctsPlayer(UniformEvaluator(), batch=512)
+    # Quick moves: small batches while the tree is small.
+    assert p.effective_batch(800, 0) == 8
+    assert p.effective_batch(3200, 0) == 8
+    # Long searches start big (like Ishtar's Medium/Long), within 2*sqrt(budget).
+    assert p.effective_batch(20_000, 0) == 50
+    assert p.effective_batch(100_000, 0) == 250
+    assert p.effective_batch(1_000_000, 0) == 256
+    # Grows with the tree, up to the cap.
+    assert p.effective_batch(1_000_000, 40_000) == 400
+    assert p.effective_batch(1_000_000, 1_000_000) == 512
+    assert MctsPlayer(UniformEvaluator(), batch=32).effective_batch(1_000_000, 0) == 32
+
+
+def test_engine_reports_recent_speed():
+    import time
+
+    from qzero.engine import EngineSession
+    from qzero.net import UniformEvaluator
+
+    out = []
+    eng = EngineSession(UniformEvaluator(), out.append, visits=300, batch=8, info_interval=0.1)
+    eng.handle("setoption name ponderlimit value 1000000")
+    eng.handle("go ponder")
+    time.sleep(3.0)
+    eng.handle("stop")
+    speeds = [int(l.split()[l.split().index("nps") + 1]) for l in out if l.startswith("info playertomove")]
+    assert len(speeds) > 10 and all(v >= 0 for v in speeds) and speeds[-1] > 0
