@@ -46,6 +46,16 @@ cargo test --release --no-default-features
 python -m pytest -q tests
 ```
 
+### Updating
+
+The Rust core is compiled, so after pulling new code rebuild it before running anything:
+
+```bash
+git pull && maturin develop --release
+```
+
+If you forget, `import qzero` stops with a message saying exactly this.
+
 ## Try it right away
 
 Two networks are included, so the analysis board works before you train anything:

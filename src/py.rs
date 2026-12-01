@@ -10,6 +10,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use rand::SeedableRng;
 
+/// Version of the interface between this compiled module and the Python package.
+pub const CORE_API: u32 = 3;
+
 fn verr<E: std::fmt::Display>(e: E) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
@@ -395,6 +398,8 @@ impl PySearcher {
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Bumped whenever the Python code needs something new from this module.
+    m.add("CORE_API", CORE_API)?;
     m.add("NUM_ACTIONS", NUM_ACTIONS)?;
     m.add("NUM_PLANES", NUM_PLANES)?;
     m.add("NUM_SQUARES", NSQ)?;
