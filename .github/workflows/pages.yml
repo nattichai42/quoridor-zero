@@ -58,8 +58,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --exclude-drafts \
-                  --json tagName,createdAt --jq '[.[] | select(.tagName | startswith("net-"))]
-                  | sort_by(.createdAt) | reverse | .[0].tagName // empty' || true)
+                  --json tagName,publishedAt --jq '[.[] | select(.tagName | startswith("net-"))]
+                  | sort_by(.publishedAt) | reverse | .[0].tagName // empty' || true)
           if [ -n "$TAG" ] && gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
                                 --pattern model.onnx --dir "$RUNNER_TEMP/net"; then
             echo "Using network $TAG"

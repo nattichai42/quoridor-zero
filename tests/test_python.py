@@ -226,7 +226,7 @@ class FakeGitHub:
         self.n = 0
 
     def net_releases(self):
-        return sorted(self.releases, key=lambda r: r["created_at"], reverse=True)
+        return sorted(self.releases, key=lambda r: r["published_at"], reverse=True)
 
     def create_release(self, tag, name, body):
         if any(r["tag_name"] == tag for r in self.releases):
@@ -235,7 +235,7 @@ class FakeGitHub:
 
             raise urllib.error.HTTPError("u", 422, "exists", {}, io.BytesIO())
         self.n += 1
-        rel = {"id": self.n, "tag_name": tag, "name": name, "body": body, "created_at": f"{self.n:04d}",
+        rel = {"id": self.n, "tag_name": tag, "name": name, "body": body, "created_at": "same-commit", "published_at": f"{self.n:04d}",
                "assets": [], "html_url": f"https://example/{tag}"}
         self.releases.append(rel)
         return rel

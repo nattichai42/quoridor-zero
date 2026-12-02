@@ -69,7 +69,9 @@ class GitHub:
         """Network releases, newest first."""
         rels = self._json("GET", "/releases?per_page=100") or []
         rels = [r for r in rels if r.get("tag_name", "").startswith(TAG_PREFIX) and not r.get("draft")]
-        return sorted(rels, key=lambda r: r.get("created_at", ""), reverse=True)
+        # Publication time: `created_at` is the tagged commit's date, shared by
+        # every release made from the same commit.
+        return sorted(rels, key=lambda r: r.get("published_at") or r.get("created_at", ""), reverse=True)
 
     def create_release(self, tag: str, name: str, body: str) -> dict:
         return self._json("POST", "/releases", {"tag_name": tag, "name": name, "body": body, "make_latest": "true"})
