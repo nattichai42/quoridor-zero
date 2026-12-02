@@ -8,9 +8,8 @@ on:
   push:
     branches: [main]
     paths: ["web/**", "wasm/**", "src/**", "python/qzero/web/**", "scripts/build_web.sh", "scripts/web_models.py", "Cargo.*", ".github/workflows/pages.yml"]
-  # A training run published a better network (qzero-train --publish-repo).
-  release:
-    types: [published]
+  # Also started by new-network.yml when training publishes a better network
+  # (Pages accepts deploys from main only, not from a release's tag).
   workflow_dispatch:
 
 permissions:

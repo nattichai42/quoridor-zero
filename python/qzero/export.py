@@ -15,9 +15,20 @@ from ._core import NUM_PLANES, State
 from .net import load_model
 
 
+class _PolicyValue(torch.nn.Module):
+    """Only the policy and value outputs (what the search uses), traced cleanly."""
+
+    def __init__(self, net: torch.nn.Module):
+        super().__init__()
+        self.net = net
+
+    def forward(self, planes: torch.Tensor):
+        return self.net(planes, aux=False)
+
+
 def export(model_path: str, out: str, opset: int = 17) -> Path:
-    model, ckpt = load_model(model_path, "cpu")
-    model.eval()
+    net, ckpt = load_model(model_path, "cpu")
+    model = _PolicyValue(net).eval()
     dummy = torch.from_numpy(np.stack([State().encode()] * 2))
     out_path = Path(out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,21 @@
+# A training run published a better network as a release (qzero-train --publish-repo):
+# rebuild the website on main with it. (A run started by the release itself would run on
+# the release's tag, which GitHub Pages refuses to deploy.)
+name: New network
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  actions: write
+
+jobs:
+  rebuild-website:
+    if: startsWith(github.event.release.tag_name, 'net-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start the website build on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
