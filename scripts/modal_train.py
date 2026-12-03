@@ -94,7 +94,8 @@ def train(hours: float, take_over: bool = False, ref: str = "main", publish: boo
                          "This launcher does not start new runs.")
 
     publish = publish and bool(os.environ.get("QZ_GITHUB_TOKEN"))
-    proc = subprocess.Popen(trainer_command(sys.executable, hours, take_over, publish))
+    # Own process group, so a stop request reaches the trainer once, through `forward` below.
+    proc = subprocess.Popen(trainer_command(sys.executable, hours, take_over, publish), start_new_session=True)
 
     # If Modal asks this job to stop, let the trainer finish its iteration and save.
     def forward(signum, frame):

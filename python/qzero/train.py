@@ -629,7 +629,10 @@ def main(argv=None) -> None:
         def final_sync() -> None:  # also after an error: frees the run for the next trainer
             if not sync_done:
                 try:
-                    sync.release(iteration)
+                    # The last saved checkpoint, not an iteration that was cut off mid-way.
+                    from .portable import local_iteration
+
+                    sync.release(max(local_iteration(run), 0))
                 except Exception:
                     pass
 
@@ -932,7 +935,9 @@ def main(argv=None) -> None:
     if link is not None:
         link.wait()  # let the last network reach the workers
     if sync is not None:
-        sync.release(iteration)
+        from .portable import local_iteration
+
+        sync.release(max(local_iteration(run), 0))
         sync_done = True
         print(f"Run '{run.name}' saved on {hub!r} at iteration {iteration}: it can continue on any machine",
               flush=True)
