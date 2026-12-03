@@ -81,10 +81,13 @@ class RunSync:
         st = self.remote_state()
         if st and st.get("owner") != self.owner and not st.get("released"):
             age = time.time() - float(st.get("heartbeat", 0))
-            if age < float(st.get("stale_after", MIN_STALE_SECONDS)) and not take_over:
+            limit = float(st.get("stale_after", MIN_STALE_SECONDS))
+            if age < limit and not take_over:
                 raise RunBusy(
                     f"run '{self.run.name}' is being trained by {st.get('owner')} (last update {age / 60:.0f} min ago, "
-                    f"iteration {st.get('iteration')}). Stop that one first, or start with --take-over."
+                    f"iteration {st.get('iteration')}). Stop that one first. If it is no longer running (e.g. Colab "
+                    f"disconnected), start with --take-over (TAKE_OVER = True in the notebooks), or wait: it is "
+                    f"taken over automatically in {(limit - age) / 60:.0f} min."
                 )
         with tempfile.TemporaryDirectory() as d:
             it = max(local_iteration(self.run), int(st.get("iteration", 0)) if st else 0)
