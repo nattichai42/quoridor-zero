@@ -209,6 +209,29 @@ the game files it has used. Each side keeps working if the other is not running:
 a first network (or shares one with `--init-model`), and a trainer without workers trains alone.
 For testing, `--hub dir:<folder>` uses a folder instead of Hugging Face.
 
+### A portable run: continue on Kaggle, Colab or any computer
+
+With `--hub <repo> --sync` the whole run (checkpoint with optimizer state, settings, log, the
+self-play data in the replay window, recent snapshots) is also kept on the hub, updated in the
+background after every iteration. A trainer started anywhere with the same run name first downloads
+that copy if it is newer than its own, then continues:
+
+```bash
+HF_TOKEN=... qzero-train --run runs/main --hub <hf-user>/qzero-selfplay --sync
+```
+
+* only one trainer may run a run at a time: another one refuses to start while the first is active
+  (`--take-over` overrides; a trainer that vanished is taken over automatically after about 30 minutes,
+  longer when its iterations are slow);
+* with `--sync`, a hub that cannot be reached stops the trainer instead of starting a fresh run that
+  would overwrite the shared one;
+* `qzero-sync status|push|pull --run runs/main --hub <repo>` shows the run on the hub, uploads a local
+  run (e.g. one downloaded from Kaggle), or downloads the hub's copy.
+
+Notebooks: the Kaggle notebook syncs when `HUB_REPO` and `HF_TOKEN` are set (`SYNC_RUN`), and can copy
+an attached run to the hub on CPU only (`UPLOAD_ONLY = True`, no GPU quota needed);
+[`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) continues the run on Colab's free GPU.
+
 ### How strong will it get, and how long does it take?
 
 Nobody can promise "as strong as Ishtar": that depends on compute, network
@@ -485,3 +508,4 @@ positions (identical legal moves, distances and selections), and self-play games
 | `python/qzero/export.py` | checkpoint → ONNX export for the website |
 | `python/qzero/publish.py` | publishing better networks to GitHub releases during training |
 | `python/qzero/hub.py`, `worker.py` | distributed self-play: shared storage and the worker |
+| `python/qzero/portable.py` | keeping a run on the hub so it can continue on any machine (`qzero-sync`) |

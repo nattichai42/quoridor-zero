@@ -20,6 +20,7 @@ qzero-engine = "qzero.server:main"
 qzero-eval = "qzero.evaluate:main"
 qzero-export = "qzero.export:main"
 qzero-worker = "qzero.worker:main"
+qzero-sync = "qzero.portable:main"
 
 [tool.maturin]
 python-source = "python"

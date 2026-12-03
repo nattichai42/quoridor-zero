@@ -361,3 +361,62 @@ def test_hub_collects_worker_games_and_drops_stale(tmp_path):
     saved = list((run / "data").glob("iter_0031_hub*.npz"))
     assert len(saved) == 1 and len(load_samples(saved[0])[2]) == 8
     assert link.collect(iteration=32)[0] is None
+
+
+def test_portable_run_moves_between_machines(tmp_path):
+    import json
+    import time
+
+    import pytest
+
+    from qzero.hub import DirHub
+    from qzero.portable import RunBusy, RunSync
+
+    hub = DirHub(tmp_path / "hub")
+
+    def fake_run(root, iteration, data_iters):
+        run = root / "main"
+        (run / "data").mkdir(parents=True)
+        (run / "latest.pt").write_bytes(b"weights-%d" % iteration)
+        (run / "config.json").write_text("{}")
+        (run / "log.jsonl").write_text("".join(json.dumps({"iteration": i}) + "\n" for i in range(1, iteration + 1)))
+        for i in data_iters:
+            (run / "data" / f"iter_{i:04d}.npz").write_bytes(b"data-%d" % i)
+        return run
+
+    a = fake_run(tmp_path / "A", 5, [4, 5])
+    sa = RunSync(hub, a, owner="kaggle")
+    sa.claim()
+    assert sa.restore_if_newer() is None  # nothing newer on the hub
+    sa.push(5, wait=True)
+
+    # Another machine must wait while the first one trains, unless it takes over.
+    b_root = tmp_path / "B" / "main"
+    b_root.mkdir(parents=True)
+    with pytest.raises(RunBusy):
+        RunSync(hub, b_root, owner="colab").claim()
+    sa.release(5)
+
+    sb = RunSync(hub, b_root, owner="colab")
+    sb.claim()
+    assert sb.restore_if_newer() == 5
+    assert (b_root / "latest.pt").read_bytes() == b"weights-5"
+    assert sorted(p.name for p in (b_root / "data").iterdir()) == ["iter_0004.npz", "iter_0005.npz"]
+
+    # B trains on: new data, the oldest file pruned; the hub follows.
+    time.sleep(0.01)
+    (b_root / "latest.pt").write_bytes(b"weights-6")
+    (b_root / "data" / "iter_0006.npz").write_bytes(b"data-6")
+    (b_root / "data" / "iter_0004.npz").unlink()
+    with open(b_root / "log.jsonl", "a") as f:
+        f.write(json.dumps({"iteration": 6}) + "\n")
+    sb.release(6)
+    assert sorted(hub.files("runs/main/data/")) == ["runs/main/data/iter_0005.npz", "runs/main/data/iter_0006.npz"]
+
+    # Back on A (older local copy): the newer run replaces it, stale local data included.
+    sa2 = RunSync(hub, a, owner="kaggle-2")
+    sa2.claim()
+    assert sa2.restore_if_newer() == 6
+    assert (a / "latest.pt").read_bytes() == b"weights-6"
+    assert sorted(p.name for p in (a / "data").iterdir()) == ["iter_0005.npz", "iter_0006.npz"]
+    assert sa2.restore_if_newer() is None

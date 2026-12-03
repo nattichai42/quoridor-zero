@@ -422,7 +422,7 @@ def evaluate_vs(model, device, opponent: str, games: int, visits: int, seed: int
 
 # Flags that only affect the current invocation and are not saved in config.json.
 SESSION_ONLY = ("run", "preset", "max_hours", "prune_data", "stop_url", "publish_repo", "publish_every",
-                "publish_games", "publish_threshold", "publish_keep", "hub", "hub_max_stale")
+                "publish_games", "publish_threshold", "publish_keep", "hub", "hub_max_stale", "sync", "take_over")
 
 
 class HubLink:
@@ -572,6 +572,11 @@ def main(argv=None) -> None:
     ap.add_argument("--hub", default=None,
                     help="distributed self-play: share the network with workers and train on their games too. "
                          "A Hugging Face dataset 'user/name' (token in HF_TOKEN) or 'dir:<folder>'")
+    ap.add_argument("--sync", action="store_true", default=None,
+                    help="keep this run on the hub too (needs --hub): continue it on any machine; "
+                         "a newer copy on the hub is downloaded first")
+    ap.add_argument("--take-over", dest="take_over", action="store_true", default=None,
+                    help="with --sync: start even if the hub says another trainer is running this run")
     ap.add_argument("--hub-max-stale", dest="hub_max_stale", type=int, default=10,
                     help="ignore worker games played by networks more than this many iterations old")
     ap.add_argument("--publish-repo", dest="publish_repo", default=None,
@@ -589,6 +594,47 @@ def main(argv=None) -> None:
 
     run = Path(args.run)
     (run / "data").mkdir(parents=True, exist_ok=True)
+
+    hub, sync = None, None
+    if args.hub:
+        from .hub import open_hub
+
+        try:
+            hub = open_hub(args.hub)
+        except Exception as e:
+            if args.sync:  # never start a fresh run that would then overwrite the shared one
+                raise SystemExit(f"Not starting: --sync needs the hub, which could not be opened ({e})")
+            print(f"Hub off: could not open {args.hub} ({type(e).__name__}: {e})", flush=True)
+    if args.sync:
+        if hub is None:
+            raise SystemExit("--sync needs --hub")
+        from .portable import RunBusy, RunSync
+
+        sync = RunSync(hub, run)
+        try:
+            sync.claim(take_over=bool(args.take_over))
+        except RunBusy as e:
+            raise SystemExit(f"Not starting: {e}")
+        restored = sync.restore_if_newer()  # errors stop here, before anything is overwritten
+        if restored is None:
+            from .portable import local_iteration
+
+            if local_iteration(run) >= 0:
+                sync.push(local_iteration(run))  # on the hub right away, not only after the first iteration
+            print(f"Run '{run.name}': the local copy is the newest; it is kept on {hub!r} as training goes on",
+                  flush=True)
+        import atexit
+
+        def final_sync() -> None:  # also after an error: frees the run for the next trainer
+            if not sync_done:
+                try:
+                    sync.release(iteration)
+                except Exception:
+                    pass
+
+        atexit.register(final_sync)
+    sync_done = False
+
     cfg_path = run / "config.json"
     if cfg_path.exists():
         # Resuming: keep the saved settings, apply only flags given explicitly.
@@ -738,16 +784,11 @@ def main(argv=None) -> None:
                   f"if it scores {args.publish_threshold:.0%}+ against the last published network", flush=True)
 
     link = None
-    if args.hub:
-        from .hub import open_hub
-
-        try:
-            link = HubLink(open_hub(args.hub), run, max_stale=args.hub_max_stale)
-            link.share(model, iteration, cfg)
-            print(f"Distributed self-play via {link.hub!r}: workers get each new network and their games "
-                  "are added every iteration", flush=True)
-        except Exception as e:
-            print(f"Hub off: could not open {args.hub} ({type(e).__name__}: {e})", flush=True)
+    if hub is not None:
+        link = HubLink(hub, run, max_stale=args.hub_max_stale)
+        link.share(model, iteration, cfg)
+        print(f"Distributed self-play via {hub!r}: workers get each new network and their games "
+              "are added every iteration", flush=True)
 
     stop = StopControl(run / "STOP", args.stop_url)
     if args.stop_url:
@@ -881,12 +922,19 @@ def main(argv=None) -> None:
         reserve = max(reserve, 1.5 * (time.time() - t0 - sp_time) + 120.0)
         if args.prune_data:
             prune_data(run, cfg["window"])
+        if sync is not None:
+            sync.push(iteration, seconds_per_iteration=time.time() - t0)
         if cut_short:
             why = stop.reason or "time limit (--max-hours)"
             print(f"Stopped ({why}). Checkpoint is saved; rerun to resume.", flush=True)
             break
     if link is not None:
         link.wait()  # let the last network reach the workers
+    if sync is not None:
+        sync.release(iteration)
+        sync_done = True
+        print(f"Run '{run.name}' saved on {hub!r} at iteration {iteration}: it can continue on any machine",
+              flush=True)
 
 
 if __name__ == "__main__":

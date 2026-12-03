@@ -64,12 +64,21 @@ class Hub:
         """Copy `path` to `dest`. False if it does not exist."""
         raise NotImplementedError
 
-    def _put(self, files: dict[str, Path], message: str) -> None:
-        """Add or replace files atomically ({path in hub: local file})."""
+    def commit(self, add: dict[str, Path], delete: list[str], message: str) -> None:
+        """Add or replace files ({path in hub: local file}) and delete others, as one change."""
         raise NotImplementedError
 
+    def _put(self, files: dict[str, Path], message: str) -> None:
+        self.commit(files, [], message)
+
     def _delete(self, paths: list[str], message: str) -> None:
-        raise NotImplementedError
+        self.commit({}, paths, message)
+
+    def files(self, prefix: str = "") -> list[str]:
+        return [f for f in self._files() if f.startswith(prefix)]
+
+    def get(self, path: str, dest: Path) -> bool:
+        return self._get(path, Path(dest))
 
     # -- network -------------------------------------------------------------
     def net_info(self) -> Optional[dict]:
@@ -131,10 +140,10 @@ class DirHub(Hub):
         shutil.copy(src, dest)
         return True
 
-    def _put(self, files: dict[str, Path], message: str) -> None:
+    def commit(self, add: dict[str, Path], delete: list[str], message: str) -> None:
         # Copy everything first, then rename, so readers never see half a file.
         staged = []
-        for path, local in files.items():
+        for path, local in add.items():
             dst = self.root / path
             dst.parent.mkdir(parents=True, exist_ok=True)
             tmp = dst.with_name(dst.name + ".part")
@@ -142,9 +151,7 @@ class DirHub(Hub):
             staged.append((tmp, dst))
         for tmp, dst in staged:
             os.replace(tmp, dst)
-
-    def _delete(self, paths: list[str], message: str) -> None:
-        for p in paths:
+        for p in delete:
             try:
                 (self.root / p).unlink()
             except FileNotFoundError:
@@ -182,17 +189,13 @@ class HfHub(Hub):
         except EntryNotFoundError:
             return False
 
-    def _put(self, files: dict[str, Path], message: str) -> None:
-        from huggingface_hub import CommitOperationAdd
+    def commit(self, add: dict[str, Path], delete: list[str], message: str) -> None:
+        from huggingface_hub import CommitOperationAdd, CommitOperationDelete
 
-        ops = [CommitOperationAdd(path_in_repo=p, path_or_fileobj=str(local)) for p, local in files.items()]
-        self.api.create_commit(self.repo, ops, commit_message=message, repo_type="dataset")
-
-    def _delete(self, paths: list[str], message: str) -> None:
-        from huggingface_hub import CommitOperationDelete
-
-        ops = [CommitOperationDelete(path_in_repo=p) for p in paths]
-        self.api.create_commit(self.repo, ops, commit_message=message, repo_type="dataset")
+        ops = [CommitOperationAdd(path_in_repo=p, path_or_fileobj=str(local)) for p, local in add.items()]
+        ops += [CommitOperationDelete(path_in_repo=p) for p in delete]
+        if ops:
+            self.api.create_commit(self.repo, ops, commit_message=message, repo_type="dataset")
 
     def compact(self) -> None:
         self.api.super_squash_history(self.repo, repo_type="dataset")
