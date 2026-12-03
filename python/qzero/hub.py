@@ -163,7 +163,10 @@ class HfHub(Hub):
 
     def __init__(self, repo: str, token: Optional[str] = None, create: bool = True):
         from huggingface_hub import HfApi
+        from huggingface_hub.utils import disable_progress_bars
 
+        # Uploads happen every iteration; per-file progress bars would bury the training log.
+        disable_progress_bars()
         self.repo = repo
         self.token = token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
         self.api = HfApi(token=self.token)
