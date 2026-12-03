@@ -610,7 +610,8 @@ def main(argv=None) -> None:
             raise SystemExit("--sync needs --hub")
         from .portable import RunBusy, RunSync
 
-        sync = RunSync(hub, run)
+        # QZ_RUN_OWNER: a fixed trainer name, so a job its platform restarts may resume its own run.
+        sync = RunSync(hub, run, owner=os.environ.get("QZ_RUN_OWNER") or None)
         try:
             sync.claim(take_over=bool(args.take_over))
         except RunBusy as e:

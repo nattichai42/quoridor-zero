@@ -232,6 +232,26 @@ Notebooks: the Kaggle notebook syncs when `HUB_REPO` and `HF_TOKEN` are set (`SY
 an attached run to the hub on CPU only (`UPLOAD_ONLY = True`, no GPU quota needed);
 [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb) continues the run on Colab's free GPU.
 
+#### On a Modal GPU
+
+[`scripts/modal_train.py`](scripts/modal_train.py) continues the run on [Modal](https://modal.com),
+whose free plan includes $30 of compute a month: about 30 hours on an L4 (the default) or 37 on a
+T4, at Modal's standard prices including CPU and memory.
+
+1. `pip install modal`, then `modal setup` to log in.
+2. Modal dashboard → Secrets → new **Custom** secret named `qzero` with `HF_TOKEN` (and optionally
+   `QZ_GITHUB_TOKEN` to publish better networks).
+3. Train, detached so it keeps going after you close the terminal:
+
+   ```bash
+   modal run --detach scripts/modal_train.py --hours 8
+   ```
+
+`--gpu T4` picks the cheaper GPU, `--take-over` starts even if the hub still lists a trainer that
+vanished. Stop early with `control/STOP` as usual; `modal app stop qzero-train` stops at once and
+loses the iteration in progress. If Modal moves the job to another machine, it resumes the run
+from the hub by itself.
+
 ### How strong will it get, and how long does it take?
 
 Nobody can promise "as strong as Ishtar": that depends on compute, network
